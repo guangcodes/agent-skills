@@ -64,6 +64,39 @@ test("线上客户端始终 GET，禁止重定向，拒绝其他主机", async (
   );
   await assert.rejects(get("//other.example/api/test"), /无效 API/);
 });
+test("线上 GET 仅报告可识别的传输错误，不回显凭据、网址或任意错误码", async (t) => {
+  const config = { host: "https://sonar.rydev.work", token: "squ_fixture_private" };
+  const sensitive = "private-message " + config.token + " https://internal.example/secret";
+  const withCode = (code) => Object.assign(new Error(sensitive), { code });
+  const cases = [
+    ["DNS", new TypeError(sensitive, { cause: withCode("ENOTFOUND") }), [/ENOTFOUND/]],
+    ["多个连接错误", new TypeError(sensitive, {
+      cause: new AggregateError([withCode("UND_ERR_CONNECT_TIMEOUT"), withCode("ECONNREFUSED")], sensitive),
+    }), [/UND_ERR_CONNECT_TIMEOUT/, /ECONNREFUSED/]],
+    ["超时", new DOMException(sensitive, "TimeoutError"), [/timeout|超时/i]],
+    ["未知错误码", new TypeError(sensitive, { cause: withCode("PRIVATE_CUSTOM_CODE") }), []],
+  ];
+  for (const [name, failure, expected] of cases) {
+    await t.test(name, async () => {
+      const get = onlineClient(config, async () => { throw failure; });
+      await assert.rejects(get("/api/server/version", { project: "private-query" }), (error) => {
+        assert.match(error.message, /\/api\/server\/version/);
+        for (const pattern of expected) assert.match(error.message, pattern);
+        assert.doesNotMatch(error.message, /squ_fixture_private|https?:\/\/|private-message|private-query|PRIVATE_CUSTOM_CODE/);
+        return true;
+      });
+    });
+  }
+});
+test("线上 GET 收到 HTTP 403 时保留状态码并隐藏响应正文", async () => {
+  const get = onlineClient({ host: "https://sonar.rydev.work", token: "squ_fixture_private" },
+    async () => new Response("private-response-body squ_fixture_private", { status: 403 }));
+  await assert.rejects(get("/api/server/version"), (error) => {
+    assert.match(error.message, /HTTP 403/);
+    assert.doesNotMatch(error.message, /private-response-body|squ_fixture_private/);
+    return true;
+  });
+});
 test("本机写 API 拒绝线上、主机别名与重定向；错误不泄露正文", async () => {
   for (const url of [
     "https://sonar.rydev.work",
