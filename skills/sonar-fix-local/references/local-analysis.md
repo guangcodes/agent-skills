@@ -54,7 +54,19 @@ Scanner 只读挂载源码与原项目 node_modules，写入个人缓存/工作�
 
 本机仅导入有凭证的 LCOV 覆盖率，命令行显式清空 `sonar.coverageReportPaths`、`sonar.testExecutionReportPaths` 和旧的 `sonar.typescript.lcov.reportPaths`，避免继承指向未复制、陈旧或未验证报告的路径。测试执行 XML 不导入，因此不提供测试数量、时长或失败数；`result.json` 中 `testExecutionReportsImported=false` 明确记录此边界。
 
-容器上限 4 GB、Node heap 2560 MB、Java heap 512 MB 是本机有限验证通过的起点，Sonar 容器上限 3 GB。先核对实际 Docker 可用内存；不足时报告环境限制，不停止其他服务或改全局资源配置。amd64 Scanner 在 ARM 宿主上使用模拟，可能较慢。
+Scanner 默认容器上限 4096 MiB、Node 堆上限 2560 MiB、Java 堆上限 512 MiB。Sonar 容器上限 3 GiB。先确认 Docker 的可用内存能同时容纳扫描容器、Sonar 服务和其他运行开销；不足时报告环境限制，不停止其他服务或改全局资源配置。amd64 Scanner 在 ARM 宿主上使用模拟，可能较慢。
+
+通过预检、开始调用 Scanner 时更新 `<run>/scanner-memory.json`，清理后可继续读取。用 `scanId` 和 `startedAt` 确认扫描尝试。支持 cgroup v2 时，`peakBytes` 为截至 `lastSampleAt` 的容器内核内存高水位，除以 1,048,576 得 MiB。约每 5 秒读取一次，因此该值是整轮峰值的下界。`oomKillCount` 为截至采样时的内核 OOM 杀进程次数。`dockerOomEvent` 为 `true` 表示 Docker 记录到本次 OOM 事件，`false` 表示在本次启动至退出的事件记录中未见 OOM，缺少证据时为 `null`。结合这些记录和 `scanner.log` 判断 Bridge 无响应的原因。
+
+若 `scanner.log` 显示根 tsconfig 仅分析少量目标文件，却重复加载数千个文件，可在项目的 `sonar-project.properties` 中用 `sonar.typescript.tsconfigPaths` 指定覆盖全部入口的子项目与工具配置。验证时固定业务源码、规则、覆盖率输入和内存上限，逐项比对分析文件、Issues、Hotspots 和覆盖率，再比较 Scanner 内存。配置路径由各项目维护。
+
+若 Docker 记录了 Scanner 容器 OOM，且有足够余量，可只提高本次 Scanner 容器上限，保持 Node 堆不变：
+
+```sh
+SFL_SCANNER_MEMORY_MIB=5120 node <skill-directory>/scripts/runtime.mjs scan <run>
+```
+
+若复扫明确报告 Node 堆耗尽，再用 `SFL_SCANNER_NODE_HEAP_MIB` 配合提高容器上限。两个参数均为 MiB 正整数，仅作用于该次 `scan`。容器上限须大于 Node 和 Java 堆上限之和，并为堆外内存留出余量。
 
 等待本次 CE task 最多两分钟。成功后只读取该 analysisId 的结果，完整分页读取全量未解决 Issues 和待审 Hotspots，保留规则号/文件/行号。结果位于 `<run>/result.json`，包含原始 Gate，但 `newCodeGateEvaluated` 固定为 false。本版本不建立新代码基线，原始 `OK` 不表示新代码门禁通过。
 

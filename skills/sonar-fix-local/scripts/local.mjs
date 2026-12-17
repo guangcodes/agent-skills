@@ -70,6 +70,21 @@ export function localOrigin(value) {
     throw Error("本机 API 必须为 http://127.0.0.1:<port>");
   return u.origin;
 }
+const transportCodes = new Set([
+  "ENOTFOUND", "EAI_AGAIN", "ENETUNREACH", "EHOSTUNREACH", "ECONNREFUSED",
+  "ECONNRESET", "ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_SOCKET", "CERT_HAS_EXPIRED", "ERR_TLS_CERT_ALTNAME_INVALID",
+  "DEPTH_ZERO_SELF_SIGNED_CERT", "SELF_SIGNED_CERT_IN_CHAIN",
+  "UNABLE_TO_VERIFY_LEAF_SIGNATURE", "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+]);
+
+function transportErrorCodes(error) {
+  const causes = [error, error?.cause, ...(Array.isArray(error?.cause?.errors) ? error.cause.errors : [])];
+  const codes = new Set(causes.map(cause => cause?.code).filter(code => transportCodes.has(code)));
+  if (causes.some(cause => cause?.name === "TimeoutError")) codes.add("TimeoutError");
+  return codes.size ? `（${[...codes].join("、")}）` : "";
+}
+
 export function onlineClient(config, fetcher = fetch, audit = []) {
   if (config.host !== "https://sonar.rydev.work")
     throw Error("拒绝向其他线上主机发送凭据");
@@ -91,8 +106,8 @@ export function onlineClient(config, fetcher = fetch, audit = []) {
         redirect: "error",
         signal: AbortSignal.timeout(30000),
       });
-    } catch {
-      throw Error(`线上 GET ${u.pathname} 失败，凭据与响应正文未输出`);
+    } catch (error) {
+      throw Error(`线上 GET ${u.pathname} 失败${transportErrorCodes(error)}，凭据与响应正文未输出`);
     }
     audit.push({ method: "GET", path: u.pathname, status: r.status });
     if (!r.ok)
@@ -131,49 +146,11 @@ export function checkSnapshot(run) {
   );
 }
 export async function prepare(root, { cache = CACHE, fetcher = fetch } = {}) {
-  root = fs.realpathSync(root);
-  const config = loadConfig(root);
-  const names = snapshotFiles(root);
-  // 凭据文件即使意外成为非忽略文件，也不进入快照。
-  if (
-    names.some(
-      (n) =>
-        /(^|\/)\.env(?:$|\.)/.test(n) &&
-        !/\.env\.(example|sample|template)$/.test(n),
-    )
-  )
-    throw Error("源码清单含环境凭据文件，停止复制");
-  if (
-    names.some((n) =>
-      /\.(py|java|go|cs|rb|php|kts?|scala|swift|cpp|c|h|xml|xsd|xsl|xslt|tf(?:vars)?(?:\.json)?|hcl|bicep)$/i.test(n),
-    )
-  )
-    throw Error(
-      "当前流程只核验 JS/TS 前端相关分析器；其他语言需先补充配置同步方案",
-    );
-  const id = crypto.randomBytes(8).toString("hex");
-  const run = path.join(cache, "runs", id);
-  if (run === root || run.startsWith(root + path.sep))
-    throw Error("工具与缓存必须放项目之外");
-  fs.mkdirSync(run, { recursive: true, mode: 0o700 });
-  fs.chmodSync(run, 0o700);
-  const identity = projectIdentity(root);
-  const state = {
-    id,
-    root,
-    projectIdentity: identity,
-    projectKey: projectKey(identity),
-    project: `sonar-fix-local-${id}`,
-    server: `sfl-${id}-server`,
-    proxy: `sfl-${id}-access`,
-    scanner: `sfl-${id}-scanner`,
-    network: `sfl-${id}`,
-    cache,
-    // null 表示新运行尚未绑定 Docker；缺少字段的旧运行不能自动认领资源。
-    docker: null,
-    capturedAt: new Date().toISOString(),
-  };
-  save(path.join(run, "state.json"), state);
+  const config = loadConfig(fs.realpathSync(root));
+  return prepareFromConfig(root, ({ run, state }) => exportOnlineConfig(run, state, config, fetcher), { cache });
+}
+
+async function exportOnlineConfig(run, state, config, fetcher) {
   const audit = [];
   const get = onlineClient(config, fetcher, audit);
   try {
@@ -253,52 +230,99 @@ export async function prepare(root, { cache = CACHE, fetcher = fetch } = {}) {
       // 显式 chmod 避免宿主 umask 077 把读取权限再次屏蔽。
       fs.chmodSync(path.join(run, "yaml.jar"), 0o644);
     }
-    const manifest = {
-      head: execFileSync("git", ["rev-parse", "HEAD"], {
-        cwd: root,
-        encoding: "utf8",
-      }).trim(),
-      ...fingerprint(root, names),
-    };
-    for (const [name] of manifest.files) {
-      const dst = path.join(run, "source", name);
-      fs.mkdirSync(path.dirname(dst), { recursive: true });
-      fs.copyFileSync(path.join(root, name), dst);
-    }
-    if (
-      fingerprint(
-        path.join(run, "source"),
-        manifest.files.map(([n]) => n),
-      ).sourceFingerprint !== manifest.sourceFingerprint ||
-      fingerprint(root).sourceFingerprint !== manifest.sourceFingerprint
-    )
-      throw Error("复制期间源码变化，丢弃本轮并重新采集");
-    save(path.join(run, "source-manifest.json"), manifest);
-    save(path.join(run, "state.json"), state);
-    for (const d of [".scannerwork", "node_modules", "coverage"])
-      fs.mkdirSync(path.join(run, "source", d), { recursive: true });
-    execFileSync("git", ["init", "-q", "--template="], {
-      cwd: path.join(run, "source"),
-    });
-    execFileSync(
-      "git",
-      [
-        "--literal-pathspecs",
-        "add",
-        "-f",
-        "--pathspec-from-file=-",
-        "--pathspec-file-nul",
-      ],
-      {
-        cwd: path.join(run, "source"),
-        input: manifest.files.map(([n]) => n).join("\0") + "\0",
-      },
-    );
-    return run;
   } finally {
     save(path.join(run, "online-read-audit.json"), audit);
   }
 }
+
+export async function prepareFromConfig(root, configure, { cache = CACHE } = {}) {
+  root = fs.realpathSync(root);
+  const names = snapshotFiles(root);
+  // 凭据文件即使意外成为非忽略文件，也不进入快照。
+  if (
+    names.some(
+      (n) =>
+        /(^|\/)\.env(?:$|\.)/.test(n) &&
+        !/\.env\.(example|sample|template)$/.test(n),
+    )
+  )
+    throw Error("源码清单含环境凭据文件，停止复制");
+  if (
+    names.some((n) =>
+      /\.(py|java|go|cs|rb|php|kts?|scala|swift|cpp|c|h|xml|xsd|xsl|xslt|tf(?:vars)?(?:\.json)?|hcl|bicep)$/i.test(n),
+    )
+  )
+    throw Error(
+      "当前流程只核验 JS/TS 前端相关分析器；其他语言需先补充配置同步方案",
+    );
+  const id = crypto.randomBytes(8).toString("hex");
+  const run = path.join(cache, "runs", id);
+  if (run === root || run.startsWith(root + path.sep))
+    throw Error("工具与缓存必须放项目之外");
+  fs.mkdirSync(run, { recursive: true, mode: 0o700 });
+  fs.chmodSync(run, 0o700);
+  const identity = projectIdentity(root);
+  const state = {
+    id,
+    root,
+    projectIdentity: identity,
+    projectKey: projectKey(identity),
+    project: `sonar-fix-local-${id}`,
+    server: `sfl-${id}-server`,
+    proxy: `sfl-${id}-access`,
+    scanner: `sfl-${id}-scanner`,
+    network: `sfl-${id}`,
+    cache,
+    // null 表示新运行尚未绑定 Docker；缺少字段的旧运行不能自动认领资源。
+    docker: null,
+    capturedAt: new Date().toISOString(),
+  };
+  save(path.join(run, "state.json"), state);
+  await configure({ run, state, names });
+  const manifest = {
+    head: execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: root,
+      encoding: "utf8",
+    }).trim(),
+    ...fingerprint(root, names),
+  };
+  for (const [name] of manifest.files) {
+    const dst = path.join(run, "source", name);
+    fs.mkdirSync(path.dirname(dst), { recursive: true });
+    fs.copyFileSync(path.join(root, name), dst);
+  }
+  if (
+    fingerprint(
+      path.join(run, "source"),
+      manifest.files.map(([n]) => n),
+    ).sourceFingerprint !== manifest.sourceFingerprint ||
+    fingerprint(root).sourceFingerprint !== manifest.sourceFingerprint
+  )
+    throw Error("复制期间源码变化，丢弃本轮并重新采集");
+  save(path.join(run, "source-manifest.json"), manifest);
+  save(path.join(run, "state.json"), state);
+  for (const d of [".scannerwork", "node_modules", "coverage"])
+    fs.mkdirSync(path.join(run, "source", d), { recursive: true });
+  execFileSync("git", ["init", "-q", "--template="], {
+    cwd: path.join(run, "source"),
+  });
+  execFileSync(
+    "git",
+    [
+      "--literal-pathspecs",
+      "add",
+      "-f",
+      "--pathspec-from-file=-",
+      "--pathspec-file-nul",
+    ],
+    {
+      cwd: path.join(run, "source"),
+      input: manifest.files.map(([n]) => n).join("\0") + "\0",
+    },
+  );
+  return run;
+}
+
 export function localClient(origin, token, fetcher = fetch, signal) {
   origin = localOrigin(origin);
   return async (endpoint, params = {}, post = false, form = null) => {

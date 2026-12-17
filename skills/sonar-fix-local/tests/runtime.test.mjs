@@ -84,6 +84,8 @@ fs.appendFileSync(path.join(run, 'docker-calls.jsonl'), JSON.stringify(raw)+'\\n
 const emit = value => process.stdout.write(JSON.stringify(value));
 const startedFile = path.join(run, 'created-resources.json');
 const created = fs.existsSync(startedFile) ? JSON.parse(fs.readFileSync(startedFile)) : {};
+const scannerArgsFile = path.join(run, 'scanner-args.json');
+const scannerId = 'a'.repeat(64);
 const preflight = args[0] === 'info' ? 'info' : args[0] === 'context' ? args[1] : null;
 if (mode === 'preflight-' + preflight) {
   fs.writeFileSync(path.join(run, 'preflight-ready'), String(process.pid));
@@ -141,6 +143,17 @@ if (args[0] === 'context') {
   else emit([{Endpoints:{docker:{Host:mode === 'endpoint-changed' ? 'unix:///tmp/other-docker.sock' : 'unix:///tmp/local-docker.sock'}}}]);
 } else if (args[0] === 'info') {
   console.log(mode === 'daemon-changed' ? 'other-daemon' : 'fixture-daemon');
+} else if (args[0] === 'ps' && mode === 'scan-memory-oom') {
+  if (fs.existsSync(scannerArgsFile)) console.log(scannerId);
+} else if (args[0] === 'exec' && mode === 'scan-memory-oom') {
+  if (args[1] !== scannerId) process.exit(1);
+  console.log('4294897664 1');
+  fs.writeFileSync(path.join(run, 'memory-read'), 'ready');
+} else if (args[0] === 'events') {
+  if (mode === 'scan-memory-oom') console.log('start\\noom\\ndie');
+  if (mode === 'scan-memory-ordinary') console.log('start\\ndie');
+  if (mode === 'scan-memory-short-oom') console.log('oom');
+  if (mode === 'scan-memory-unknown') process.exit(1);
 } else if (mode === 'rm-fails' && (args[0] === 'rm' || (args[0] === 'network' && args[1] === 'rm'))) {
   console.error('Removal failed'); process.exit(1);
 } else if (mode === 'daemon-down') {
@@ -171,7 +184,18 @@ if (args[0] === 'context') {
   if (removed[args[2]]) { console.error('Error response from daemon: network '+args[2]+' not found'); process.exit(1); }
   emit([{Internal:true,Labels:{'sonar-fix-local.run':mode === 'foreign' ? 'fedcba9876543210' : '0123456789abcdef'}}]);
 } else if (args[0] === 'run') {
-  fs.writeFileSync(path.join(run, 'scanner-args.json'), JSON.stringify(raw));
+  fs.writeFileSync(scannerArgsFile, JSON.stringify(raw));
+  if (mode === 'scan-memory-oom') {
+    const deadline = Date.now() + 7000;
+    const timer = setInterval(() => {
+      if (fs.existsSync(path.join(run, 'memory-read')) || Date.now() >= deadline) {
+        clearInterval(timer);
+        process.exit(3);
+      }
+    }, 10);
+    return;
+  }
+  if (mode === 'scan-memory-unknown') process.exit(137);
   if (mode === 'scan-pending') {
     fs.writeFileSync(path.join(run, 'scanner-ready'), String(process.pid));
     process.on('SIGTERM',()=>{});
@@ -214,6 +238,98 @@ if (args[0] === 'context') {
       ),
   };
 }
+
+test("Scanner 内存默认值和单次覆盖仅作用于扫描容器", (t) => {
+  const defaults = fixture(t);
+  defaults.execute("scan", "capture", {
+    SFL_SCANNER_MEMORY_MIB: undefined,
+    SFL_SCANNER_NODE_HEAP_MIB: undefined,
+  });
+  const defaultArgs = JSON.parse(fs.readFileSync(path.join(defaults.run, "scanner-args.json")));
+  assert.equal(defaultArgs[defaultArgs.indexOf("--memory") + 1], "4096m");
+  assert.ok(defaultArgs.includes("-Dsonar.javascript.node.maxspace=2560"));
+
+  const custom = fixture(t);
+  custom.execute("scan", "capture", {
+    SFL_SCANNER_MEMORY_MIB: "5120",
+    SFL_SCANNER_NODE_HEAP_MIB: "3072",
+  });
+  const customArgs = JSON.parse(fs.readFileSync(path.join(custom.run, "scanner-args.json")));
+  assert.equal(customArgs[customArgs.indexOf("--memory") + 1], "5120m");
+  assert.ok(customArgs.includes("-Dsonar.javascript.node.maxspace=3072"));
+  assert.ok(customArgs.includes("SONAR_SCANNER_JAVA_OPTS=-Xmx512m"));
+});
+
+test("Scanner 拒绝非法内存参数及装不下两个堆的容器上限", (t) => {
+  const f = fixture(t);
+  const invalid = f.execute("scan", "capture", { SFL_SCANNER_MEMORY_MIB: "5g" });
+  assert.equal(invalid.status, 1);
+  assert.match(invalid.stderr, /SFL_SCANNER_MEMORY_MIB.*MiB/);
+  const undersized = f.execute("scan", "capture", {
+    SFL_SCANNER_MEMORY_MIB: "4096",
+    SFL_SCANNER_NODE_HEAP_MIB: "3584",
+  });
+  assert.equal(undersized.status, 1);
+  assert.match(undersized.stderr, /扫描容器内存必须大于 Node 与 Java 堆上限之和/);
+  assert.equal(fs.existsSync(path.join(f.run, "docker-calls.jsonl")), false);
+});
+
+test("Scanner 内存报告保留子进程 OOM 和内核高水位，即使扫描退出码为 3", async (t) => {
+  const f = fixture(t);
+  const lock = await lockFixture(t, f);
+  const result = f.execute("scan", "scan-memory-oom", {
+    SFL_SCANNER_MEMORY_MIB: "4608", SFL_SCANNER_NODE_HEAP_MIB: "2560",
+  });
+  assert.equal(result.status, 1, result.stderr);
+  const report = JSON.parse(fs.readFileSync(path.join(f.run, "scanner-memory.json")));
+  assert.equal(report.memoryLimitMiB, 4608);
+  assert.equal(report.nodeHeapMiB, 2560);
+  assert.equal(report.javaHeapMiB, 512);
+  assert.equal(report.peakBytes, 4294897664);
+  assert.equal(report.peakSource, "cgroup-v2-memory.peak");
+  assert.ok(report.samples >= 1);
+  assert.equal(report.oomKillCount, 1);
+  assert.equal(report.dockerOomEvent, true);
+  assert.equal(f.credentials().length, 0);
+  assert.equal(fs.existsSync(lock.lockDir), false);
+
+  const args = JSON.parse(fs.readFileSync(path.join(f.run, "scanner-args.json")));
+  const scanLabel = args.find((arg) => arg.startsWith("sonar-fix-local.scan="));
+  assert.ok(report.scanId);
+  assert.equal(scanLabel, "sonar-fix-local.scan=" + report.scanId);
+  const calls = fs.readFileSync(path.join(f.run, "docker-calls.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+  const metricCalls = calls.filter((call) => ["ps", "exec", "events"].includes(call[2]));
+  for (const call of metricCalls)
+    assert.deepEqual(call.slice(0, 2), ["--host", "unix:///tmp/local-docker.sock"]);
+  for (const command of ["ps", "events"])
+    assert.ok(metricCalls.some((call) => call.includes(command) && call.includes("label=" + scanLabel)), command);
+  assert.ok(metricCalls.some((call) => call.includes("exec") && call.includes("a".repeat(64))));
+});
+
+test("Scanner 内存报告按扫描尝试更新，短扫描单独判断 OOM 事件和缺失样本", (t) => {
+  const f = fixture(t);
+  const file = path.join(f.run, "scanner-memory.json");
+  let previousLabel;
+  for (const [mode, expectedOomEvent] of [
+    ["scan-memory-ordinary", false], ["scan-memory-short-oom", true], ["scan-memory-unknown", null],
+  ]) {
+    const result = f.execute("scan", mode);
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /scanner\.log/);
+    const report = JSON.parse(fs.readFileSync(file));
+    assert.equal(report.peakBytes, null);
+    assert.equal(report.peakSource, null);
+    assert.equal(report.samples, 0);
+    assert.equal(report.oomKillCount, null);
+    assert.equal(report.dockerOomEvent, expectedOomEvent);
+    const args = JSON.parse(fs.readFileSync(path.join(f.run, "scanner-args.json")));
+    const label = args.find((arg) => arg.startsWith("sonar-fix-local.scan="));
+    assert.ok(report.scanId);
+    assert.equal(label, "sonar-fix-local.scan=" + report.scanId);
+    assert.notEqual(label, previousLabel);
+    previousLabel = label;
+  }
+});
 
 for (const [name, properties, expected] of [
   [
@@ -926,6 +1042,33 @@ for (const signal of ["SIGINT", "SIGTERM"]) {
   }
 }
 
+const successfulAnalysisResponses = {
+  "/api/ce/task": { task: { status: "SUCCESS", analysisId: "analysis-current" } },
+  "/api/ce/component": { current: { status: "SUCCESS", analysisId: "analysis-current" }, queue: [] },
+  "/api/issues/search": { paging: { total: 0 }, issues: [] },
+  "/api/hotspots/search": { paging: { total: 0 }, hotspots: [] },
+  "/api/measures/component": { component: { measures: [] } },
+  "/api/qualitygates/project_status": { projectStatus: { status: "OK", conditions: [] } },
+};
+
+test("Scanner 内存报告无法写入时仍完成分析并保留其成功结果", (t) => {
+  const f = fixture(t);
+  fs.mkdirSync(path.join(f.run, "scanner-memory.json"));
+  save(path.join(f.run, "credentials.json"), { origin: "http://127.0.0.1:19090", token: "test-token" });
+  const fakeApi = path.join(f.base, "fake-analysis-api.cjs");
+  fs.writeFileSync(fakeApi, `
+    const responses = ${JSON.stringify(successfulAnalysisResponses)};
+    globalThis.fetch = async (url) => {
+      const data = responses[url.pathname];
+      return Response.json(data ?? {}, { status: data ? 200 : 404 });
+    };
+  `);
+  const result = f.execute("scan", "scan-success", { NODE_OPTIONS: `--require "${fakeApi}"` });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /scanner-memory\.json/);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(f.run, "result.json"))).analysisId, "analysis-current");
+});
+
 test("Scanner 成功后轮询并保存当前结果，stop 才释放资源和锁", { timeout: 15000 }, async (t) => {
   const f = fixture(t);
   const lock = await lockFixture(t, f);
@@ -933,14 +1076,7 @@ test("Scanner 成功后轮询并保存当前结果，stop 才释放资源和锁"
   const server = http.createServer((request, response) => {
     const endpoint = new URL(request.url, "http://127.0.0.1").pathname;
     requested.push(endpoint);
-    const data = {
-      "/api/ce/task": { task: { status: "SUCCESS", analysisId: "analysis-current" } },
-      "/api/ce/component": { current: { status: "SUCCESS", analysisId: "analysis-current" }, queue: [] },
-      "/api/issues/search": { paging: { total: 0 }, issues: [] },
-      "/api/hotspots/search": { paging: { total: 0 }, hotspots: [] },
-      "/api/measures/component": { component: { measures: [] } },
-      "/api/qualitygates/project_status": { projectStatus: { status: "OK", conditions: [] } },
-    }[endpoint];
+    const data = successfulAnalysisResponses[endpoint];
     response.writeHead(data ? 200 : 404, { "Content-Type": "application/json" });
     response.end(JSON.stringify(data || {}));
   });
@@ -953,6 +1089,9 @@ test("Scanner 成功后轮询并保存当前结果，stop 才释放资源和锁"
   const saved = JSON.parse(fs.readFileSync(path.join(f.run, "result.json")));
   assert.equal(saved.analysisId, "analysis-current");
   assert.equal(saved.snapshotMatchesCurrent, true);
+  const memory = JSON.parse(fs.readFileSync(path.join(f.run, "scanner-memory.json")));
+  assert.equal(memory.peakBytes, null);
+  assert.equal(memory.dockerOomEvent, null);
   assert.ok(requested.includes("/api/ce/task"));
   assert.ok(fs.existsSync(lock.lockDir));
   assert.equal(fs.existsSync(path.join(lock.lockDir, `.scan-${lock.metadata.holderToken}`)), false);
@@ -961,4 +1100,5 @@ test("Scanner 成功后轮询并保存当前结果，stop 才释放资源和锁"
   assert.equal(fs.existsSync(lock.lockDir), false);
   assert.equal(f.credentials().length, 0);
   assert.ok(fs.existsSync(path.join(f.run, "result.json")));
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.run, "scanner-memory.json"))), memory);
 });

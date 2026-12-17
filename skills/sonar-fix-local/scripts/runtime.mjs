@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { runChild } from "./process.mjs";
+import { monitorScannerMemory } from "./scanner-memory.mjs";
 import { pathToFileURL } from "node:url";
 import { parseProperties, serializeCsvValues, scannerSettings } from "./properties.mjs";
 import { read, save } from "./state.mjs";
@@ -22,6 +23,15 @@ import {
 } from "./lock.mjs";
 
 const SCANNER = "sonarsource/sonar-scanner-cli:12.2.0.4256_8.1.0";
+const SCANNER_JAVA_HEAP_MIB = 512;
+
+function scannerMemorySetting(name, fallback) {
+  const value = process.env[name] ?? String(fallback);
+  const mib = Number(value);
+  if (!/^[1-9][0-9]*$/.test(value) || !Number.isSafeInteger(mib))
+    throw Error(`${name} 必须是以 MiB 为单位的正整数`);
+  return mib;
+}
 function dockerEnvironment(host) {
   const env = { ...process.env };
   delete env.SONAR_TOKEN;
@@ -128,7 +138,7 @@ async function runtimeFor(run, bind = false, signal, cleanup = false) {
 function boundRuntime(s, signal) {
   return {
     s,
-    docker: (args) => docker(args, s.docker.host, signal),
+    docker: (args, commandSignal = signal) => docker(args, s.docker.host, commandSignal),
     logged: (args, log, signal) => logged(args, log, s.docker.host, signal),
     owned: (name, network = false) => owned(name, s.id, network, s.docker.host, signal),
   };
@@ -500,6 +510,10 @@ async function cleanupSettledRun(run, holderToken) {
 }
 
 export async function scan(run, signal) {
+  const memoryMiB = scannerMemorySetting("SFL_SCANNER_MEMORY_MIB", 4096);
+  const nodeHeapMiB = scannerMemorySetting("SFL_SCANNER_NODE_HEAP_MIB", 2560);
+  if (memoryMiB - nodeHeapMiB <= SCANNER_JAVA_HEAP_MIB)
+    throw Error("扫描容器内存必须大于 Node 与 Java 堆上限之和，并留出堆外开销");
   const raw = read(path.join(run, "state.json"));
   const identity = raw.projectIdentity || projectIdentity(raw.root);
   // Rejection is outside the cleanup catch: this invocation has not claimed
@@ -589,59 +603,64 @@ export async function scan(run, signal) {
         ? serializeCsvValues(onlineExclusions.values)
         : (onlineExclusions?.value ?? "");
     throwIfAborted(signal);
-    await logged(
-    [
-      "run",
-      "--rm",
-      "--name",
-      s.scanner,
-      "--label",
-      `sonar-fix-local.run=${s.id}`,
-      "--platform",
-      "linux/amd64",
-      "--network",
-      s.network,
-      "--user",
-      "0",
-      "--memory",
-      "4g",
-      "--cpus",
-      "4",
-      "-e",
-      "SONAR_SCANNER_JAVA_OPTS=-Xmx512m",
-      "-e",
-      "SONAR_SCANNER_OPTS=-Xmx512m",
-      "-e",
-      "SCANNER_WORKDIR_PATH=/usr/src/.scannerwork",
-      "--env-file",
-      `${run}/scanner.env`,
-      "-v",
-      `${run}/source:/usr/src:ro`,
-      "-v",
-      `${run}/work:/usr/src/.scannerwork`,
-      "-v",
-      `${s.cache}/scanner-cache:/opt/sonar-scanner/.sonar/cache`,
-      "-v",
-      `${s.root}/node_modules:/usr/src/node_modules:ro`,
-      SCANNER,
-      `-Dsonar.host.url=http://${s.server}:9000`,
-      `-Dsonar.projectKey=${s.project}`,
-      "-Dsonar.projectName=Local Sonar analysis",
-      "-Dsonar.scm.disabled=true",
-      "-Dsonar.scanner.skipJreProvisioning=true",
-      "-Dsonar.javascript.node.maxspace=2560",
-      "-Dsonar.javascript.lcov.reportPaths=coverage/lcov.info",
-      // 只导入有凭证的 LCOV，不读取项目中未验证的覆盖率或测试执行 XML。
-      "-Dsonar.typescript.lcov.reportPaths=",
-      "-Dsonar.coverageReportPaths=",
-      "-Dsonar.testExecutionReportPaths=",
-      `-Dsonar.exclusions=${exclusions}${exclusions ? "," : ""}**/.git/**`,
-      ...Object.entries(scanSettings).map(([key, value]) => `-D${key}=${value}`),
-      "-Dsonar.qualitygate.wait=false",
-    ],
-    path.join(run, "scanner.log"),
-    signal,
-    );
+    const memory = monitorScannerMemory(run, {
+      docker, signal, memoryLimitMiB: memoryMiB, nodeHeapMiB, javaHeapMiB: SCANNER_JAVA_HEAP_MIB,
+    });
+    try {
+      await logged([
+        "run",
+        "--rm",
+        "--name",
+        s.scanner,
+        "--label",
+        `sonar-fix-local.run=${s.id}`,
+        "--label",
+        memory.label,
+        "--platform",
+        "linux/amd64",
+        "--network",
+        s.network,
+        "--user",
+        "0",
+        "--memory",
+        `${memoryMiB}m`,
+        "--cpus",
+        "4",
+        "-e",
+        `SONAR_SCANNER_JAVA_OPTS=-Xmx${SCANNER_JAVA_HEAP_MIB}m`,
+        "-e",
+        `SONAR_SCANNER_OPTS=-Xmx${SCANNER_JAVA_HEAP_MIB}m`,
+        "-e",
+        "SCANNER_WORKDIR_PATH=/usr/src/.scannerwork",
+        "--env-file",
+        `${run}/scanner.env`,
+        "-v",
+        `${run}/source:/usr/src:ro`,
+        "-v",
+        `${run}/work:/usr/src/.scannerwork`,
+        "-v",
+        `${s.cache}/scanner-cache:/opt/sonar-scanner/.sonar/cache`,
+        "-v",
+        `${s.root}/node_modules:/usr/src/node_modules:ro`,
+        SCANNER,
+        `-Dsonar.host.url=http://${s.server}:9000`,
+        `-Dsonar.projectKey=${s.project}`,
+        "-Dsonar.projectName=Local Sonar analysis",
+        "-Dsonar.scm.disabled=true",
+        "-Dsonar.scanner.skipJreProvisioning=true",
+        `-Dsonar.javascript.node.maxspace=${nodeHeapMiB}`,
+        "-Dsonar.javascript.lcov.reportPaths=coverage/lcov.info",
+        // 只导入有凭证的 LCOV，不读取项目中未验证的覆盖率或测试执行 XML。
+        "-Dsonar.typescript.lcov.reportPaths=",
+        "-Dsonar.coverageReportPaths=",
+        "-Dsonar.testExecutionReportPaths=",
+        `-Dsonar.exclusions=${exclusions}${exclusions ? "," : ""}**/.git/**`,
+        ...Object.entries(scanSettings).map(([key, value]) => `-D${key}=${value}`),
+        "-Dsonar.qualitygate.wait=false",
+      ], path.join(run, "scanner.log"), signal);
+    } finally {
+      await memory.finish();
+    }
     throwIfAborted(signal);
     const task = fs
       .readFileSync(path.join(run, "work/report-task.txt"), "utf8")
