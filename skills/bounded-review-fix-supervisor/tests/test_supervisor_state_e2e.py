@@ -1199,6 +1199,54 @@ raise SystemExit(int(os.environ.get("FAKE_REVIEW_EXIT", "0")))
             ],
         )
 
+    def test_initial_binding_and_blocked_incremental_handoff(self):
+        self.begin()
+        self.record_review([self.finding("original")])
+        window = self.begin_fix_window()
+        snapshot = self.invoke("hash-diff", "--state", str(self.state))
+        review = window["latest_review_result"]
+        self.assertTrue(review["review_complete"])
+        self.assertEqual(review["coverage_status"], "covered")
+        self.assertEqual(window["baseline_tree"], snapshot["baseline_tree"])
+        self.assertEqual(window["history"][-1]["event"], "fix_window_started")
+        self.assertEqual(window["history"][-1]["diff_files"], snapshot["changed_paths"])
+        self.assertEqual(review["reviewed_diff_hash"], snapshot["diff_hash"])
+        self.assertEqual(window["active_fix_input_diff_hash"], snapshot["diff_hash"])
+
+        result = self.record_fix(
+            "partial", begin_window=False, expected=3,
+            status="blocked", exit_reason="needs_decision", unresolved_count=1,
+            coverage_status="partial", review_checkpoint=None,
+            exit_test_count=0, exit_test_status="skipped",
+            exit_test_skip_reason="blocked_before_exit_validation",
+            validation_status="unverified",
+        )
+        self.assertEqual(result["exit_reason"], "code_review_fix_loop_blocked")
+        self.assertEqual(result["latest_fix_result"]["unresolved_count"], 1)
+        self.assertEqual(result["review_checkpoint_count"], 1)
+        self.assertEqual(result["phase"], "stopped")
+
+    def test_zero_round_block_takes_precedence_over_no_persistent_change(self):
+        self.begin()
+        reviewed = self.record_review([self.finding("needs-decision")])
+        self.begin_fix_window()
+        finding = {**reviewed["latest_findings"][0], "status": "needs_decision"}
+        blocked = dict(
+            begin_window=False, change=False, fix_rounds=0,
+            status="blocked", exit_reason="needs_decision", unresolved_count=1,
+            exit_test_count=0, exit_test_status="skipped", validation_status="unverified",
+            checkpoint_findings=[finding],
+        )
+        rejected = self.record_fix(
+            "blocked", **blocked, exit_test_skip_reason="no_persistent_change", expected=2,
+        )
+        self.assertIn("exit_test_skip_reason does not match", rejected["error"])
+        result = self.record_fix(
+            "blocked", **blocked, exit_test_skip_reason="blocked_before_exit_validation", expected=3,
+        )
+        self.assertEqual(result["exit_reason"], "code_review_fix_loop_blocked")
+        self.assertEqual(result["phase"], "stopped")
+
     def test_clean_no_change_child_checkpoint_can_complete(self):
         self.begin()
         self.record_review([self.finding("false-positive")])

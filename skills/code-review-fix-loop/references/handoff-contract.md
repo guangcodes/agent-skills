@@ -22,6 +22,13 @@
 
 只有用户明确指定退出验证模式时，才增加配对的 `test_mode` 与 `test_mode_reason=user:<mode>`；默认 light 不写入这两个字段。对该 object 使用 UTF-8、`ensure_ascii=true`、key 排序且无多余空白的 JSON 编码，再计算 lowercase SHA-256，得到 `requirement_digest`。后续用户要求变化时旧结果不得复用，必须产生新的需求快照。
 
+## 父级审查输入
+
+用冻结需求及摘要和当前规范快照核对 `begin-fix-window` 已验收的输入，区分两种来源。
+
+- 父级初审仅适用于首个窗口。确认 `latest_review_result` 的 `review_complete=true`、`coverage_status=covered`，保留原 findings。用父级 `baseline_tree` 和本窗口 `fix_window_started.diff_files` 核对基线和完整路径，初审 `reviewed_diff_hash`、`active_fix_input_diff_hash` 和当前 v1 快照的 `diff_hash` 必须一致。初审对象无需重复携带子检查点字段。
+- 后续窗口必须核对完整子检查点的 source、覆盖、snapshot contract、baseline、完整路径和含 HEAD 的 hash，不得退回初审规则。
+
 ## skill-result.json
 
 ```json
@@ -70,10 +77,10 @@
 - `status` 只能是 `complete`、`incomplete`、`blocked`；`exit_reason` 必须非空。
 - `requirements_snapshot` 必须逐字携带本次循环冻结并用于 review 的完整需求 object；`requirement_digest` 必须由该 object 按上一节规则重新计算得到。后续启动 Supervisor 时直接把这个 object 写为 `requirements.json`，不得从摘要或自然语言重新合成。
 - 未收到上层纠偏指令时，`alignment_directive` 和 `alignment_resolution_evidence` 必须为 `null`，`alignment_directive_status` 必须为 `not_applicable`。收到指令时必须逐字回显，状态只能是 `resolved` 或 `unresolved`，并给出非空解决证据；`status=complete` 只允许与 `resolved` 配对。
-- `fix_rounds` 为 `0`–`5`；`unresolved_count` 等于 checkpoint 内 `actionable`、`needs_decision`、`needs_clarification`、`blocked` 的数量。
-- `coverage_status` 使用 `covered`、`partial`、`uncovered`。可复用 checkpoint 必须是 `covered`；无法形成时使用 `review_checkpoint=null`，上层会 fail closed。
+- `fix_rounds` 为 `0`–`5`；`unresolved_count` 按去重后的台账统计待修复、需要决策、需要澄清和阻塞项。有检查点时必须等于其中 `actionable`、`needs_decision`、`needs_clarification`、`blocked` 的总数。
+- `coverage_status` 使用 `covered`、`partial`、`uncovered`。增量结果最多为 `partial`，不得写入 checkpoint。完成和可续接的轮次耗尽都必须有当前完整累计审查的 `covered` 检查点；无法形成时使用 `status=blocked` 和 `review_checkpoint=null`，仍按台账计数，上层停止续接。
 - `complete` 只和 `converged + unresolved_count=0` 配对；可续接的轮次耗尽只和 `incomplete + max_fix_rounds_reached + fix_rounds=5` 配对。
-- snapshot 必须由本 Skill 的 `workspace-snapshot.py --baseline <review_baseline>` 在最后 review 前后稳定采集。
+- 自行审查时用 `workspace-snapshot.py --baseline <review_baseline>` 在最后全量 review 前后采集稳定快照。零修改复用父级审查时保留原始绑定，用同一助手复算一致后输出完整子检查点，不能用增量快照补齐。
 - 退出验证字段遵守主 Skill 的一次性阶段规则；执行时 skip reason 为 null，跳过时使用标准原因。
 
 ## Finding 状态映射
