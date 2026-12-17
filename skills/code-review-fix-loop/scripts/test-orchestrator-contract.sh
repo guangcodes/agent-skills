@@ -116,7 +116,6 @@ assert_contains 'max_fix_rounds = 5' "$skill_dir/SKILL.md" 'repair-batch limit r
 assert_not_contains 'superpowers:' "$skill_dir/SKILL.md" 'removed Superpowers references do not remain'
 assert_not_contains 'REQUIRED SUB-SKILL:' "$skill_dir/SKILL.md" 'orchestrator has no dangling mandatory sub-skill references'
 assert_not_contains 'max_final_review_attempts' "$skill_dir/SKILL.md" 'final full-review attempt state is removed'
-assert_not_contains '最终全量 review' "$skill_dir/SKILL.md" 'final full-review phase is removed'
 assert_contains '没有修复项时写 `无已修复项`' "$skill_dir/SKILL.md" 'zero-fix report has an explicit value'
 assert_contains 'cumulative_review_count = 0' "$skill_dir/SKILL.md" 'cumulative review count starts at zero'
 assert_contains 'validation_status = unverified' "$skill_dir/SKILL.md" 'review coverage and validation status are tracked separately'
@@ -164,16 +163,26 @@ assert_contains '由 `workspace-snapshot.py` 生成的当前快照字段' "$skil
 assert_contains '是否开启下一个五轮窗口由上层决定' "$skill_dir/SKILL.md" 'parent owns cross-window continuation'
 assert_contains '存在未解决指令时不得返回 `status=complete`' "$skill_dir/SKILL.md" 'an unresolved redirect cannot be discarded by a clean review'
 assert_contains '没有产生持久化修改' "$skill_dir/SKILL.md" 'zero-change exits skip automated validation'
-assert_contains '### 修复后累计全量 review' "$skill_dir/SKILL.md" 'post-fix review is explicitly cumulative and complete'
 assert_contains '不得只审 `round_paths`' "$skill_dir/SKILL.md" 'round paths do not constrain the reviewer scope'
-assert_contains '不再要求必须由本轮 `round_paths` 引入' "$skill_dir/SKILL.md" 'cumulative findings are not limited to the latest batch'
+assert_contains '不要求由最后一批引入' "$skill_dir/SKILL.md" 'cumulative findings are not limited to the latest batch'
 assert_contains '把 `coverage_status` 设为 `covered`' "$skill_dir/SKILL.md" 'a stable complete cumulative review establishes coverage'
-assert_not_contains 'focused_review_count' "$skill_dir/SKILL.md" 'obsolete focused-review counter is removed'
-assert_not_contains '中间轮次只审查 `round_paths`' "$skill_dir/SKILL.md" 'obsolete latest-batch-only scope is removed'
-assert_not_contains 'Focused review 只能把' "$skill_dir/SKILL.md" 'obsolete focused finding restriction is removed'
-assert_before '**累计全量 review**' '**退出验证与报告**' "$skill_dir/SKILL.md" 'cumulative review precedes the one exit validation phase'
+assert_contains '复用不增加审查次数' "$skill_dir/SKILL.md" 'reuse is not a fresh review'
+assert_contains '连续两轮出现同一根因' "$skill_dir/SKILL.md" 'repeated causes trigger impact reassessment'
+assert_contains '所依赖的审查证据失效' "$skill_dir/SKILL.md" 'invalid evidence requires a full review'
+assert_contains '立即对稳定快照回退全量' "$skill_dir/SKILL.md" 'uncertain impact triggers full fallback'
+assert_contains '同一快照的增量、回退和收尾全量只算一个检查点' "$skill_dir/SKILL.md" 'same-state fallback cannot trip the repeated-finding breaker'
+assert_contains '接受增量结果只记 `partial`' "$skill_dir/SKILL.md" 'incremental evidence never establishes full coverage'
+assert_contains '`fix_window_started.diff_files`' "$handoff_contract" 'initial review binds paths from the active window'
+assert_contains '`active_fix_input_diff_hash`' "$handoff_contract" 'initial review binds the verified window input hash'
+assert_contains '后续窗口必须核对完整子检查点' "$handoff_contract" 'initial evidence cannot replace later checkpoints'
+assert_contains '`review_checkpoint=null`，仍按台账计数' "$handoff_contract" 'blocked partial review preserves unresolved count'
+assert_contains '增量结果最多为 `partial`，不得写入 checkpoint' "$handoff_contract" 'partial reviews cannot pass the handoff gate'
+assert_contains '最终全量发现有效问题且未满五轮时继续修复和复审' "$skill_dir/SKILL.md" 'final findings reopen the loop within budget'
+assert_contains '不得跳过第五批复审或开始第六批' "$skill_dir/SKILL.md" 'limit stops repairs but preserves final review'
+assert_contains '拒绝旧检查点并阻塞' "$skill_dir/SKILL.md" 'post-validation drift prevents handoff'
+assert_before '**最终全量累计审查**' '**退出验证与报告**' "$skill_dir/SKILL.md" 'cumulative review precedes the one exit validation phase'
 assert_contains '$code-review-fix-loop' "$agent_file" 'default prompt explicitly invokes the skill'
-assert_contains '完整累计 diff 做一次只读静态 review' "$agent_file" 'default prompt reflects post-fix cumulative static review'
+assert_contains '中间增量' "$agent_file" 'default prompt reflects incremental reviews'
 assert_contains '默认 light 的退出验证' "$agent_file" 'default prompt reflects exit-only light validation'
 assert_contains '只有我明确要求时才使用 deep' "$agent_file" 'default prompt reflects explicit-only deep validation'
 assert_contains 'reviewer 结论不是事实本身' "$skill_dir/SKILL.md" 'findings require independent validation'
@@ -185,7 +194,6 @@ assert_contains 'GIT_NO_LAZY_FETCH=1' "$wrapper" 'reviewer and Git commands cann
 assert_contains 'GIT_TERMINAL_PROMPT=0' "$wrapper" 'reviewer and Git commands cannot prompt for credentials'
 assert_contains 'must be outside the Git worktree' "$wrapper" 'review artifacts cannot enter the frozen workspace'
 assert_contains '所有 review 只允许只读分析' "$skill_dir/SKILL.md" 'review never runs automated validation'
-assert_not_contains 'coverage_status=covered` 时结束' "$skill_dir/SKILL.md" 'completion does not require a removed final full review'
 assert_contains 'validation_status：' "$skill_dir/SKILL.md" 'final report exposes validation status'
 assert_contains 'round_test_mode：' "$skill_dir/SKILL.md" 'final report exposes the immutable round mode'
 assert_contains 'test_mode：' "$skill_dir/SKILL.md" 'final report exposes the selected test mode'
@@ -213,6 +221,18 @@ else
   fail 'cumulative mode resolves the frozen baseline from a subdirectory'
 fi
 assert_rejects 'cumulative mode rejects an unknown baseline revision' cumulative does-not-exist
+coverage_prompt='explicitly\ confirm\ complete\ coverage'
+assert_dry_run_contains 'uncommitted requests affirmative coverage' "$coverage_prompt" uncommitted
+assert_dry_run_contains 'base requests affirmative coverage' "$coverage_prompt" base "$base_branch"
+assert_dry_run_contains 'commit requests affirmative coverage' "$coverage_prompt" commit HEAD
+assert_dry_run_contains 'cumulative requests affirmative coverage' "$coverage_prompt" cumulative HEAD
+assert_rejects 'incremental requires batch evidence' incremental HEAD
+assert_rejects 'incremental rejects blank context' --context '   ' incremental HEAD
+assert_rejects 'incremental rejects missing baseline' --context facts incremental
+assert_rejects 'incremental rejects invalid baseline' --context facts incremental missing
+assert_rejects 'incremental cannot use a file allowlist' --context facts --scope-file "$scope_file" incremental HEAD
+assert_rejects 'incremental cannot narrow scope with path arguments' --context facts incremental HEAD allowed.txt
+assert_dry_run_contains 'full review can receive the same neutral context' 'batch-facts' --context batch-facts cumulative HEAD
 assert_rejects 'paths mode requires an explicit scope file' paths allowed.txt
 assert_accepts 'paths mode accepts an in-scope changed file' --scope-file "$scope_file" paths allowed.txt
 if (cd "$repo/docs" && "$wrapper" --dry-run --scope-file "$scope_file" paths allowed.txt >/dev/null 2>&1); then
@@ -274,6 +294,30 @@ if PATH="$mock_bin:$PATH" MOCK_PWD_FILE="$reviewer_pwd" MOCK_ARGS_FILE="$reviewe
   pass 'quiet mode isolates reviewer streams and runs from the repository root'
 else
   fail 'quiet mode isolates reviewer streams and runs from the repository root'
+fi
+
+baseline=$(git rev-parse 'HEAD^{tree}')
+git add allowed.txt && git commit -qm feature || exit 1
+printf 'another edit\n' >allowed.txt
+git add docs/nested.txt
+printf 'new\n' >new.txt
+context='F1 allowed.txt guard changed; related caller docs/nested.txt; $(touch injected) --sandbox danger-full-access'
+if (cd docs && PATH="$mock_bin:$PATH" MOCK_ARGS_FILE="$reviewer_args" "$wrapper" --quiet-events --output "$quiet_result" --context "$context" incremental "$baseline" >/dev/null) &&
+  grep -Fxq 'mode=incremental' "${quiet_result}.metrics" &&
+  grep -Fxq 'read-only' "$reviewer_args" &&
+  grep -Fq "frozen baseline tree $baseline" "$reviewer_args" &&
+  grep -Fq 'direct dependencies and callers' "$reviewer_args" &&
+  grep -Fq 'other entry points and independent implementations' "$reviewer_args" &&
+  grep -Fq 'original triggers and look for regressions' "$reviewer_args" &&
+  grep -Fq 'FULL_REVIEW_REQUIRED' "$reviewer_args" &&
+  grep -Fq 'Never certify cumulative coverage' "$reviewer_args" &&
+  grep -Fq 'Independently verify' "$reviewer_args" &&
+  [[ $(tail -1 "$reviewer_args") == "$context" && ! -e injected ]] &&
+  ! grep -Fq 'explicitly confirm complete coverage' "$reviewer_args" &&
+  ! grep -Fq 'Review only the current staged' "$reviewer_args"; then
+  pass 'incremental review traces impacts from an older tree and treats context as literal data'
+else
+  fail 'incremental review traces impacts from an older tree and treats context as literal data'
 fi
 
 unborn_repo="$tmp_dir/unborn-repo"

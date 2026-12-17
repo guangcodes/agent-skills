@@ -140,9 +140,9 @@ JSON fingerprint 使用稳定的 `path|symbol|root-cause|trigger`。`status` 使
 
 这些条件成立后，状态只能进入 `alignment_required`，不能直接开始下一窗口。
 
-`requirements_snapshot` 必须逐字等于 Supervisor 冻结的完整需求 object，`requirement_digest` 必须是该 object 的规范摘要；用户要求或已接受补充变化后，旧结果即使 Git hash 相同也不得接管。独立结果被后续接管时，调用方直接从这里提取 `requirements.json`，不得重新概括。`unresolved_count` 必须等于检查点中 `actionable`、`needs_decision`、`needs_clarification`、`blocked` 的总数。检查点的 snapshot contract、baseline、diff hash 和 changed paths 必须与 Supervisor 使用同版算法重新采集的当前快照完全相同。子 Skill 使用自身的 `workspace-snapshot.py` 生成可交接快照，不依赖 sibling Skill；父级还必须核对纠偏指令、状态和证据，不得把缺失字段补写成成功，也不得在相同 diff 上追加外层 review 来替代无效检查点。
+`requirements_snapshot` 必须逐字等于 Supervisor 冻结的完整需求 object，`requirement_digest` 必须是该 object 的规范摘要；用户要求或已接受补充变化后，旧结果即使 Git hash 相同也不得接管。独立结果被后续接管时，调用方直接从这里提取 `requirements.json`，不得重新概括。当 `status=blocked` 且 `review_checkpoint=null` 时，`unresolved_count` 按子窗口去重后的台账统计未终结项。有检查点时，`unresolved_count` 必须等于检查点中 `actionable`、`needs_decision`、`needs_clarification`、`blocked` 的总数。检查点的 snapshot contract、baseline、diff hash 和 changed paths 必须与 Supervisor 使用同版算法重新采集的当前快照完全相同。子 Skill 使用自身的 `workspace-snapshot.py` 生成可交接快照，不依赖 sibling Skill；父级还必须核对纠偏指令、状态和证据，不得把缺失字段补写成成功，也不得在相同 diff 上追加外层 review 来替代无效检查点。
 
-没有持久化修改时，子 Skill 可以复用父级提供的完整检查点并重分类 finding，但必须原样保留全部 fingerprint、severity 和 location。允许的终态包括 `not_actionable`、`not_introduced`、`out_of_scope`、`low_signal`；不得删除原 finding 或返回伪造的空检查点。状态助手会对 fingerprint 集合与身份字段做精确核对。
+没有持久化修改时，子 Skill 可以复用已绑定的父级初审或完整子检查点并重分类 finding，但必须原样保留全部 fingerprint、severity 和 location。允许的终态包括 `not_actionable`、`not_introduced`、`out_of_scope`、`low_signal`；不得删除原 finding 或返回伪造的空检查点。状态助手会对 fingerprint 集合与身份字段做精确核对。
 
 ## 接管已有 skill-result.json
 
@@ -208,10 +208,16 @@ JSON fingerprint 使用稳定的 `path|symbol|root-cause|trigger`。`status` 使
 - `0` 只能对应 `skipped + unverified`，且必须携带标准 `exit_test_skip_reason`；
 - `1 + passed`：light 对应 `focused`，deep 对应 `complete`，`exit_test_skip_reason=null`；
 - `1 + failed` 对应 `validation_status=failed`，`exit_test_skip_reason=null`；
-- `1 + blocked` 对应 `validation_status=blocked`，`exit_test_skip_reason=null`；
-- none 必须是 `0 + skipped + unverified + user_disabled`。
+- `1 + blocked` 对应 `validation_status=blocked`，`exit_test_skip_reason=null`。
 
-标准跳过原因只有：`user_disabled`、`no_persistent_change`、`no_applicable_automated_test`、`blocked_before_exit_validation`。非 none 模式下，零修复轮次只能使用 `no_persistent_change`；有持久化修复但确实没有适用自动化测试时只能使用 `no_applicable_automated_test`，并在台账中保留判断依据；子流程在退出验证前已经阻塞时使用 `blocked_before_exit_validation`。`not_run` 只是运行前的内部初值，不是合法的最终结构化结果。
+跳过退出验证时，按以下顺序取首个匹配的 `exit_test_skip_reason`。
+
+1. 用户明确禁测（`test_mode=none`）时必须跳过验证，使用 `0 + skipped + unverified + user_disabled`。
+2. 退出验证前已阻塞（`status=blocked`）使用 `blocked_before_exit_validation`，即使修复轮次为零。
+3. 未阻塞且没有产生持久化修改（零轮修复）使用 `no_persistent_change`。
+4. 有持久化修改但确实没有适用自动化测试时使用 `no_applicable_automated_test`，并在台账中说明依据。
+
+`not_run` 只是运行前的内部初值，不是合法的最终结构化结果。
 
 这些字段记录每个子窗口自己的退出验证。Supervisor 不运行或伪造额外测试。
 

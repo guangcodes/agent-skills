@@ -100,7 +100,9 @@ python3 <skill-dir>/scripts/supervisor-state.py begin-fix-window \
   --state <temp-state.json> --drift-check-file <drift-check.json>
 ```
 
-然后把当前 findings、用户原始要求、明确接受的补充，以及状态中完整的 `requirements` object 和 `requirement_digest` 交给 `code-review-fix-loop`。若上一窗口产生 `redirect`，还必须逐字传入状态中的 `alignment_directive`，作为下一窗口的纠偏约束；它不能扩大用户需求或写入授权。子 Skill 必须在结果中逐字回显该指令，以 `alignment_directive_status=resolved|unresolved` 声明处理状态，并给出非空 `alignment_resolution_evidence`；没有指令时只能返回 `null + not_applicable + null`。requirements 中存在用户明确模式配对时原样透传；不存在时完全省略。还要设置 `supervisor_handoff=required`，把 [references/contracts.md](references/contracts.md) 中的完整 `skill-result.json` schema 和冻结的 `baseline_tree` 交给子 Skill。子 Skill 必须原样返回完整 `requirements_snapshot` 和匹配的 digest，使用自身的 `workspace-snapshot.py` 在最后累计 review 前后采集 `git-cumulative-diff-sha256-v1` 快照，并把最终 `diff_hash`、`changed_paths` 分别逐字复制为 `review_checkpoint.reviewed_diff_hash`、`review_checkpoint.changed_paths`；父级以同版本算法独立复算，不得事后补造旧快照。
+同时传递本次命令返回的 `latest_review_result`。首次由父级初审进入窗口时，一并传递已核验的 `active_fix_input_diff_hash` 和本窗口 `fix_window_started` 事件中的 `diff_files`，与冻结的 `baseline_tree` 共同绑定初审。后续窗口传递完整子检查点。
+
+然后把当前 findings、用户原始要求、明确接受的补充，以及状态中完整的 `requirements` object 和 `requirement_digest` 交给 `code-review-fix-loop`。若上一窗口产生 `redirect`，还必须逐字传入状态中的 `alignment_directive`，作为下一窗口的纠偏约束；它不能扩大用户需求或写入授权。子 Skill 必须在结果中逐字回显该指令，以 `alignment_directive_status=resolved|unresolved` 声明处理状态，并给出非空 `alignment_resolution_evidence`；没有指令时只能返回 `null + not_applicable + null`。requirements 中存在用户明确模式配对时原样透传；不存在时完全省略。还要设置 `supervisor_handoff=required`，把 [references/contracts.md](references/contracts.md) 中的完整 `skill-result.json` schema 和冻结的 `baseline_tree` 交给子 Skill。子 Skill 必须原样返回完整 `requirements_snapshot` 和匹配的 digest，使用自身的 `workspace-snapshot.py` 在自行执行的最后累计 review 前后采集 `git-cumulative-diff-sha256-v1` 快照（零修改复用时核对父级原始绑定并复算），并把最终 `diff_hash`、`changed_paths` 分别逐字复制为 `review_checkpoint.reviewed_diff_hash`、`review_checkpoint.changed_paths`；父级以同版本算法独立复算，不得事后补造旧快照。
 
 ### 3. 复用子 Skill Review 检查点
 

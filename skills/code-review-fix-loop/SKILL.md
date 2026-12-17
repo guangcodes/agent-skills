@@ -7,7 +7,7 @@ description: Use when Codex needs to resolve actionable findings from a local co
 
 ## 核心职责
 
-只负责调度：固定审查范围、维护 finding 台账、批量修复同根因问题、调用独立 reviewer、判断收敛并报告结果。核心原则是：**没有现成 finding 时先做一次全量 review；每个产生持久化修改的修复批次后，对当前完整累计 diff 做一次全量静态 review；所有 review 始终只读；本 Skill 不在修复轮次内自行运行自动化测试；收敛完成或达到修复轮次上限后，对累计修改执行至多一次退出验证。退出验证默认使用 `light`，只有用户明确要求时才使用 `deep`。**
+冻结范围和需求，核实 findings，按根因批量修复。初审全量，中间批次独立增量复审，收尾用独立全量累计审查。每批持久化修复都必须复审。所有 reviewer 只读。轮内不自行测试，收敛或达到五轮上限时至多执行一次退出验证。
 
 ## 入口边界
 
@@ -66,13 +66,15 @@ ledger = []
 
 状态只使用：`待判断`、`待修复`、`已修复`、`已修复-未验证`、`不成立`、`非本次引入`、`范围外`、`低信号不处理`、`需要决策`、`需要澄清`、`阻塞`。
 
-`coverage_status` 只表示 reviewer 覆盖，使用 `covered`、`partial`、`uncovered`。`validation_status` 单独表示本 Skill 的退出验证证据，使用 `unverified`、`focused`、`complete`、`failed`、`blocked`。`exit_test_status` 使用 `not_run`、`passed`、`failed`、`blocked`、`skipped`。不得用测试结果替代 review 覆盖，也不得用 review 通过替代行为验证。结束循环不要求 `coverage_status=covered`，但必须如实报告覆盖边界。
+`coverage_status` 只表示 reviewer 覆盖，使用 `covered`、`partial`、`uncovered`。`validation_status` 单独表示本 Skill 的退出验证证据，使用 `unverified`、`focused`、`complete`、`failed`、`blocked`。`exit_test_status` 使用 `not_run`、`passed`、`failed`、`blocked`、`skipped`。不得用测试结果替代 review 覆盖，也不得用 review 通过替代行为验证。只有 `coverage_status=covered` 且检查点有效才允许声明完成。
 
 `round_test_mode` 固定为 `none`，不得改变。`test_mode` 只控制退出验证，使用 `none`、`light`、`deep`；`test_mode_reason` 使用 `default`、`user:none`、`user:light` 或 `user:deep`。`exit_test_count` 统计退出验证阶段，不统计阶段内的命令数，且不得超过 `1`。执行退出验证时 `exit_test_skip_reason=null`；跳过时必须记录标准原因 `user_disabled`、`no_persistent_change`、`no_applicable_automated_test` 或 `blocked_before_exit_validation`，不能只写 `not_run` 或笼统的 `skipped`。
 
 `supervisor_handoff` 默认是 `available`：最终除人类可读报告外，还按 [references/handoff-contract.md](references/handoff-contract.md) 输出可复用的结构化结果，使本次调用达到五轮上限后可以被 `bounded-review-fix-supervisor` 直接接管。开始循环时按该文件固定完整 `requirements_snapshot` 并计算 `requirement_digest`；被上层 Supervisor 调用时改为 `required`，逐字采用父级提供的完整 snapshot 和 digest，并核对二者匹配。若父级还提供 `alignment_directive`，必须把它作为本窗口约束，并在最终结果逐字回显，同时返回 `alignment_directive_status=resolved|unresolved` 和非空 `alignment_resolution_evidence`；没有指令时保持 `null + not_applicable + null`。带指令的结果只有证明 `resolved` 才能声明 `complete`。两种模式使用同一 schema，不改变本 Skill 的五轮上限、review 范围或测试归属，也不依赖 sibling Skill；不得由调用方补造缺失的需求、纠偏状态或 review 证据。
 
-开始修复前记录完整 `initial_scope_files`，并按原始目标冻结 `review_baseline`。每个修复批次只用 `round_paths` 记录本轮实际修改，但修复后的 reviewer 范围必须重新从 `review_baseline` 计算为全部 `current_diff_paths`，不得只审 `round_paths`。所有当前 diff 路径必须属于 `initial_scope_files` 或已明确纳入的直接依赖，范围外漂移必须熔断，不能静默吸收。把持久化修改并入 `cumulative_changed_paths`，退出测试必须覆盖全部累计修改，不能只看最后一轮路径。
+开始修复前冻结 `initial_scope_files` 和 `review_baseline`。独立调用时，`uncommitted` 用启动时 HEAD tree，`base` 用 merge-base tree，`commit` 用目标提交的比较基线 tree。上层调用沿用其冻结 tree 和已登记范围。每次从该 tree 计算完整 `current_diff_paths`。只允许原范围和明确纳入的直接依赖，读取关联代码不扩大写权限。若目标无法准确表示为原改动加当前修复，先在授权范围内隔离，否则阻塞。范围外漂移必须熔断。
+
+`round_paths` 记录本批实际修改，含删除、重命名两端和恢复至基线的路径。取各批并集为 `cumulative_changed_paths`，用于退出验证。
 
 需要冻结或交接工作区快照时，始终使用本 Skill 自带的规范助手，不依赖任何 sibling Skill：
 
@@ -90,7 +92,7 @@ python3 <skill-dir>/scripts/workspace-snapshot.py \
 | 独立只读审查 | `scripts/run-review.sh`，底层为 `codex exec review` |
 | 判断 finding 是否成立 | 对照当前代码、触发场景和可复现证据独立核对；reviewer 结论不是事实本身 |
 | 根因未知、已有测试失败或行为异常 | 先检查调用方提供的证据并定位根因；本 Skill 不为修复轮次自行启动测试，其他流程要求的诊断由其要求方管理 |
-| 修复 bug 或改变行为 | 只做符合现有模式的最小修复，记录为 `已修复-未验证`，等待当前完整累计 diff review 和退出验证 |
+| 修复 bug 或改变行为 | 只做符合现有模式的最小修复，记录为 `已修复-未验证`，等待复审和退出验证 |
 | 仓库开发流程、用户或上层 Skill 要求 TDD、preflight 或其他测试 | 由提出要求的流程调度、记录和解释；保留证据来源，不计入 `exit_test_count`，不得冒充为本 Skill 的退出验证 |
 | 本 Skill 的自动化验证 | 只在符合条件的退出阶段执行一次；默认 `light`，用户明确要求时才使用 `deep` |
 | 完成声明与证据核对 | 逐项记录实际命令、结果与未验证边界；不得把静态推理、review 通过、外部证据或未执行的测试写成本 Skill 的验证成功 |
@@ -153,7 +155,14 @@ python3 <skill-dir>/scripts/workspace-snapshot.py \
 - 主循环因 findings 收敛完成或 `fix_round >= max_fix_rounds` 而准备退出；
 - `test_mode` 不是 `none`。
 
-没有产生持久化修改、用户明确禁测或因其他熔断条件停止时，不启动退出验证；记录 `exit_test_status=skipped`、标准化的 `exit_test_skip_reason` 和未验证边界。无持久化修改使用 `no_persistent_change`，用户禁测使用 `user_disabled`，退出验证前已熔断使用 `blocked_before_exit_validation`。纯文档等确实没有适用自动化测试的修改可使用 `no_applicable_automated_test`，但必须在台账中写明判断依据，不得伪造验证成功。若存在适用测试但因本地环境无法启动，则启动一次退出验证阶段并记录 `exit_test_count=1`、`exit_test_status=blocked`、`exit_test_skip_reason=null`、`validation_status=blocked` 和最小阻塞证据。
+跳过退出验证时，按以下顺序取首个匹配的 `exit_test_skip_reason`。
+
+1. 用户明确禁测（`test_mode=none`）时必须跳过验证，使用 `0 + skipped + unverified + user_disabled`。
+2. 退出验证前已阻塞（`status=blocked`）使用 `blocked_before_exit_validation`，即使修复轮次为零。
+3. 未阻塞且没有产生持久化修改（零轮修复）使用 `no_persistent_change`。
+4. 有持久化修改但确实没有适用自动化测试时使用 `no_applicable_automated_test`，并在台账中说明依据。
+
+跳过时记录 `exit_test_count=0`、`exit_test_status=skipped`、`validation_status=unverified` 和未验证边界。若存在适用测试但因本地环境无法启动，则启动一次退出验证阶段并记录 `exit_test_count=1`、`exit_test_status=blocked`、`exit_test_skip_reason=null`、`validation_status=blocked` 和最小阻塞证据。
 
 符合条件时：
 
@@ -167,29 +176,31 @@ python3 <skill-dir>/scripts/workspace-snapshot.py \
 
 ## Reviewer 分层
 
-### 首次全量 review
+### 全量与复用
 
-全量 review 覆盖用户指定的完整范围：
+先核对已有独立只读结果。仅当需求快照及摘要一致、原始范围与冻结 tree 一致、审查前后规范快照稳定且仍匹配当前工作区、确实覆盖完整累计 diff、没有后续持久化写入且证据仍有效时，直接复用初审、回退或收尾全量结果。复用不增加审查次数，仍须核实 findings 和纠偏指令。父级初审按[交接契约](references/handoff-contract.md#父级审查输入)核对窗口状态，后续窗口严格核对子检查点。绑定缺失或不符时阻塞，不能补造或用重复初审掩盖。
 
-```bash
-<skill-dir>/scripts/run-review.sh --quiet-events --output <system-temp-result-path> uncommitted
-<skill-dir>/scripts/run-review.sh --quiet-events --output <system-temp-result-path> base <base-branch>
-<skill-dir>/scripts/run-review.sh --quiet-events --output <system-temp-result-path> commit <sha>
-```
-
-仅在用户没有提供可处理 finding 时调用一次；已有明确 finding 时跳过。reviewer 正常结束后执行 `initial_review_count += 1`。初始化时同时冻结后续累计 review 使用的比较基线：`uncommitted` 使用启动时的 HEAD tree，`base` 使用 merge-base tree，`commit` 使用该提交的比较基线 tree。若 commit 目标无法在当前工作树中准确表示“原提交加当前修复”的净 diff，应先使用隔离工作树或标记 `阻塞`，不得退回只审本轮路径。
-
-### 修复后累计全量 review
-
-每个产生持久化修改的修复批次完成后，都重新审查从冻结 `review_baseline` 到当前工作树的完整累计 diff，包括当前范围内全部 committed、staged、unstaged 和 untracked 变更：
+独立调用缺少有效全量结果时先做全量初审，单独的 finding 只作为线索。用下列命令，初审也可用等价的 `uncommitted`、`base <branch>` 或 `commit <sha>`，前提是解析后的目标与冻结范围完全相同，不遗漏本地层。
 
 ```bash
-<skill-dir>/scripts/run-review.sh --quiet-events --output <system-temp-result-path> cumulative <review-baseline>
+<skill-dir>/scripts/run-review.sh --quiet-events --output <temp-result> --context "$facts" cumulative <review-baseline>
 ```
 
-这仍是静态、只读 review，不运行任何自动化测试。开始 reviewer 前后都用 `workspace-snapshot.py` 采集完整 `current_diff_paths` 和 diff hash；路径、内容、HEAD 或 snapshot contract 发生漂移时拒绝结果。只有 reviewer 明确覆盖完整累计 diff 且快照稳定时，才执行 `cumulative_review_count += 1`、记录 `last_cumulative_review_diff_hash` 并把 `coverage_status` 设为 `covered`。reviewer 失败或覆盖不完整时标记 `阻塞`，不得把部分结果当作累计审查完成。
+完整累计 diff 包括冻结基线到 HEAD 的 committed 变化及 staged、unstaged、untracked 各层，即使净变化相消也分别检查。覆盖原触发场景和潜在回归，按需读取关联代码，禁止全仓扫描。只有 reviewer 明确完整覆盖（仅称无新问题不够）且快照稳定，才记录 `last_cumulative_review_diff_hash` 并把 `coverage_status` 设为 `covered`。实际成功初审计入 `initial_review_count`，修复后全量计入 `cumulative_review_count`。全量失败或覆盖不完整则阻塞。
 
-“完整累计 diff”不是全仓扫描。reviewer 只审查冻结基线后的全部当前 diff，并可读取理解这些改动所需的 tracked 直接依赖；不得审查无关历史、基线外代码或范围外工作树改动。`round_paths` 继续用于记录本轮修复和归因，但不再限制 reviewer 输入。
+### 增量复审与回退
+
+```bash
+<skill-dir>/scripts/run-review.sh --quiet-events --output <temp-result> --context "$facts" incremental <review-baseline>
+```
+
+两种审查都用简短脱敏的 `facts` 传递需求、已确认决策和范围边界、相关历史指纹与触发条件、本批变更及影响线索。参数会进入命令行，只提供事实，不附修复结论、期望裁决或原始日志。reviewer 独立核对范围、严重度和代码证据。
+
+- 复用上一份稳定快照、批前后 Git diff 和实际编辑记录，定位各层新增、修改及消失的片段。同路径再改、撤销和未跟踪内容变化不能靠路径集合差或总 hash 还原。增量上下文给出相关路径、符号和前后行为差异，必要时附最小片段。
+- 不得只审 `round_paths` 或使用 `paths` 模式代替增量。沿变化追到直接依赖和调用方、同一业务规则的其他入口、独立实现及对应测试，包括未修改的关联代码。复核原问题、边界场景、同根因遗漏与可能引入的回归。
+- 相关实现、依赖、配置、测试、需求及业务规则未变且能证明仍适用时，复用未受影响的审查和外部验证证据，不因换轮或换 reviewer 重跑。输入变化则撤销受影响的结论并重新核验，外部测试仍由原流程管理。需求变化按交接契约重新冻结，不能沿用旧摘要。
+- 轮间差异或影响范围无法可靠确定、所依赖的审查证据失效、业务规则大范围变化时直接改做全量累计审查。增量 reviewer 返回 `FULL_REVIEW_REQUIRED` 或指出同类不确定性时，保留问题线索，立即对稳定快照回退全量。启动失败、快照漂移、越权或其他覆盖缺失按原熔断规则处理，不能用回退绕过。
+- 每次持久化修改立即撤销当前检查点，覆盖降为 `uncovered`。接受增量结果只记 `partial` 和实际覆盖范围，不更新全量计数或 hash，不生成检查点。
 
 ## Reviewer 与验证职责
 
@@ -198,11 +209,10 @@ python3 <skill-dir>/scripts/workspace-snapshot.py \
 - reviewer 只做代码审查；本 Skill 的自动化验证只发生在符合条件的退出阶段。外部流程要求的测试保持其原始归属并单独记录。
 - reviewer 没有修改代码时，已有且仍绑定当前 diff 的外部证据不会因 review 本身失效，不得为 reviewer 重复执行。
 - reviewer 不得读取 `.env.local`、`.env.*.local`、credential、token、cookie、私钥或其他被 Git 忽略的凭据文件。
-- 若全量 reviewer 无法通过仓库规则遵守上述边界，先使用可自动恢复的隔离方式让本地凭据对 reviewer 不可见；无法安全隔离时标记 `阻塞`，不得直接暴露凭据。
-- wrapper 必须保持只读、使用 `--ephemeral --json`，并在 Git 根目录解析路径和启动 reviewer。由于当前 CLI 的 `--uncommitted`、`--base`、`--commit` 与自定义 review 指令互斥，wrapper 应把 scope 解析为明确的工作树范围或 commit SHA，再通过自定义只读指令调用 reviewer；不得退回无法携带禁测规则的 scope flag。仅当本轮生成新的非空结果且 reviewer 成功时才报告成功；reviewer 失败、结果缺失或范围不明确均视为 `阻塞`。
+- 若 reviewer 无法通过仓库规则遵守上述边界，先使用可自动恢复的隔离方式让本地凭据对 reviewer 不可见；无法安全隔离时标记 `阻塞`，不得直接暴露凭据。
+- wrapper 必须保持只读、使用 `--ephemeral --json`，并在 Git 根目录解析路径和启动 reviewer。由于当前 CLI 的 `--uncommitted`、`--base`、`--commit` 与自定义 review 指令互斥，wrapper 应把 scope 解析为明确的工作树范围或 commit SHA，再通过自定义只读指令调用 reviewer；不得退回无法携带禁测规则的 scope flag。仅当本轮生成新的非空结果且 reviewer 成功时才报告成功；reviewer 失败、结果缺失或原始授权范围不明确均视为 `阻塞`。
 - 调用 reviewer 时默认使用 `--quiet-events --output`：详细 JSONL 写入结果旁的 `.events.jsonl`，CLI stderr 写入 `.stderr.log`，耗时、事件/错误/结果字节数和退出状态写入 `.metrics`，主流程只读取最终结果与必要指标。等待 reviewer 时每次等待 30–60 秒，不要高频轮询、重复读取事件流或把完整事件历史送回模型。
 - `--output` 必须位于 Git worktree 外的系统临时目录；wrapper 对结果及三个 sidecar 路径执行 fail-closed 检查并拒绝 symlink。不得让 reviewer 产物进入被冻结的 diff，也不得用仓库内相对路径作为输出。
-- 累计 reviewer 接收冻结基线后的完整当前 diff 和必要的 tracked 直接依赖；不得读取无关 memory、历史任务、基线外改动或执行全仓探索。
 
 ### Reviewer 启动权限
 
@@ -233,17 +243,18 @@ app-server 初始化遭遇权限拒绝，是外层授权候选；日志数据库
 
 ## 主循环
 
-1. **固定范围与退出验证模式**：记录用户目标、原始 findings、允许修改边界、`initial_scope_files`、固定的 `round_test_mode=none`、`test_mode` 和 `test_mode_reason`；用户未提及测试时使用 `light/default`。
-2. **获取首次审查**：已有 finding 则跳过；否则执行一次全量 review。
-3. **判断并合并**：对照当前代码、触发场景和可复现证据核对 finding，合并同根因 findings，按阻塞级别组织为一个修复批次。
-4. **记录风险边界**：判断当前批次是否实际改变高风险行为；未明确选择 `deep` 时写入 `deep_not_requested`，不得改变测试模式。
-5. **批量修复**：按调度矩阵处理当前批次，记录 `round_paths` 并更新 `cumulative_changed_paths`；本 Skill 不运行轮内自动化测试，修改项保持 `已修复-未验证`。不要每修一项就启动 reviewer。
-6. **累计全量 review**：每个产生持久化修改的批次后，重新计算并只读审查从 `review_baseline` 到当前工作树的完整累计 diff；此阶段不运行任何本 Skill 管理的自动化测试。只有完整覆盖且快照稳定的结果才被接受。
-7. **限制新增 finding**：累计 reviewer 的新 finding 只要由当前完整 diff 引入、位于 `initial_scope_files` 或已明确纳入的直接依赖、并且可复现，就进入 `待修复`，不再要求必须由本轮 `round_paths` 引入。基线既有、范围外或低信号项进入对应终态或待办，不得扩大本循环。
-8. **推进或停止**：每完成一个修复批次执行 `fix_round += 1`。仍有待修复项且未触发熔断时进入下一批；否则冻结退出原因。
-9. **退出验证与报告**：仅在收敛完成或达到修复轮次上限时按退出验证阶段执行至多一次测试；测试发现的问题只入账并输出，不在本次调用中继续修复。最后分别报告 review 覆盖、退出验证状态、外部验证证据和未验证边界。
+1. **初始化**。冻结用户目标、需求、授权范围、基线和测试模式，取得或复用全量初审。所有审查结果都回到第 2 步。
+2. **核实与去重**。按下节更新同一台账，检查熔断。尚有可自动修复项且未满五轮则进入第 3 步。没有待修复项或已满五轮则进入第 5 步。其他熔断优先，不能用轮次耗尽掩盖阻塞。
+3. **集中修复**。按严重度处理已确认的同根因问题，记录高风险边界及适用的 `deep_not_requested`。有持久化修改才更新路径、标记 `已修复-未验证` 并执行 `fix_round += 1`。无进展且仍有有效问题时阻塞。reviewer 调用、回退和测试都不计修复轮次。
+4. **每批复审**。第五批、预计收尾（已处理全部已知待修复项且无待追查的影响）或命中回退条件时直接全量，一次兼作批后复审和最终审查。其余中间批次增量复审。复审完成回第 2 步，不得跳过第五批复审或开始第六批。
+5. **最终全量累计审查**。已有满足复用条件的完整结果直接使用，否则执行独立全量累计审查并回第 2 步。增量通过不能结束任务。最终全量发现有效问题且未满五轮时继续修复和复审，不重置轮次。满五轮仍有可修复项时按耗尽交接，已收敛则按收敛退出。
+6. **退出验证与报告**。按既定条件至多执行一次退出验证。交接前复核当前快照，验证期间或之后若有漂移，拒绝旧检查点并阻塞，不重启循环。
 
-`fix_round` 按修复批次计数，不按 finding、reviewer 调用、外部测试或退出验证命令计数。
+### 核实与去重
+
+对照冻结需求、基线、当前代码和触发证据判断。累计 diff 引入、授权范围内且可复现的问题均入账，不要求由最后一批引入。用稳定的 `path|symbol|root-cause|trigger` 指纹关联历史，行号或措辞变化不另计。原问题未解决则重开原项，修复引入的回归、同根因遗漏、此前未发现的问题分别记录来源。独立触发场景保留各自指纹、严重度和证据，同根因只合批，不吞并。范围外、非本次引入或低信号项按事实分类并记录理由。reviewer 未再次提及不能证明问题已解决。
+
+确认问题后先还原被破坏的业务规则，用符号引用、调用关系和针对性搜索找出相关入口、独立实现和测试，一次排查并集中修复授权内的同类缺陷。连续两轮出现同一根因（含不同指纹）时，重新核对规则、影响范围和遗漏原因，再决定修法。范围未缩小等熔断条件仍优先。
 
 ## 自动修复条件
 
@@ -252,7 +263,7 @@ app-server 初始化遭遇权限拒绝，是外层授权候选；日志数据库
 - finding 有具体触发场景且经代码事实验证成立；
 - 修法符合现有模式，不改变未确认的业务、权限、schema 或数据语义；
 - 修改局限于 `initial_scope_files` 及直接依赖；
-- 修法足够明确，可以通过当前代码事实和修复后的累计全量 review 检查，并接受退出验证前始终处于 `已修复-未验证`。
+- 修法明确且可由代码事实和独立复审核实，退出验证前保持 `已修复-未验证`。
 
 否则标记 `需要决策`、`需要澄清` 或 `阻塞`。若仓库开发流程、用户或上层 Skill 另外要求 TDD 或测试，仍由该要求方管理，不得把其工作转化为本 Skill 的轮内测试模式。
 
@@ -260,9 +271,9 @@ app-server 初始化遭遇权限拒绝，是外层授权候选；日志数据库
 
 以下任一条件成立即停止循环：
 
-- `fix_round >= max_fix_rounds`；达到轮次上限时仍按退出验证规则处理累计修改；
+- `fix_round >= max_fix_rounds` 时停止新增修复，仍须完成第五批全量复审并按退出验证规则处理；
 - 同类失败重复出现且范围没有缩小；
-- 连续两次 reviewer 的 finding 指纹与相关 diff hash 均未变化；
+- 连续两次独立审查检查点的 finding 指纹与相关 diff hash 均未变化。同一快照的增量、回退和收尾全量只算一个检查点，以全量结果为准，不重复计入停滞或同根因复发；
 - 修复持续扩大影响面；
 - reviewer 连续失败或覆盖不完整；
 - 需要生产、远程、凭据或不可逆操作；
@@ -289,7 +300,7 @@ app-server 初始化遭遇权限拒绝，是外层授权候选；日志数据库
 已验证：
 外部验证证据：
 未验证边界：
-原生 reviewer：
+原生 reviewer：区分增量范围、全量与复用
 coverage_status：
 validation_status：
 round_test_mode：
@@ -308,15 +319,15 @@ exit_test_skip_reason：
 
 无论 `supervisor_handoff=available` 还是 `required`，都在上述人类可读报告之外严格按 [references/handoff-contract.md](references/handoff-contract.md) 生成机器可读结果。`available` 不等待 sibling Skill 提供 schema；`required` 必须与调用方给定的同版 schema、完整 `requirements_snapshot` 和 `requirement_digest` 一致。结果遵守：
 
-- 收敛时使用 `status=complete`、`exit_reason=converged`、`unresolved_count=0`。
-- 第五个修复批次后的完整累计 review 仍有可修复 finding 时，使用 `status=incomplete`、`exit_reason=max_fix_rounds_reached`、`fix_rounds=5`；不得把本 Skill 的轮次耗尽伪装成 blocked。
+- 仅在完整检查点有效、台账已收敛且退出验证未失败或阻塞时使用 `status=complete`、`exit_reason=converged`、`unresolved_count=0`。
+- 第五个修复批次后的完整累计 review 仍有可修复 finding 且无其他熔断时，使用 `status=incomplete`、`exit_reason=max_fix_rounds_reached`、`fix_rounds=5`；不得把本 Skill 的轮次耗尽伪装成 blocked。
 - 返回最后一次已接受的完整累计 review 检查点，包括 `source=code-review-fix-loop`、`snapshot_contract=git-cumulative-diff-sha256-v1`、`review_complete`、`coverage_status`、冻结的 `review_baseline`、`reviewed_diff_hash`、完整 `changed_paths` 和当前 findings。`reviewed_diff_hash` 与 `changed_paths` 必须逐字复制本 Skill 在最终 review 后由 `workspace-snapshot.py` 生成的当前快照字段；内部的 `last_cumulative_review_diff_hash` 与 `current_diff_paths` 只能作为来源状态，不能以不同字段名输出。
-- 只有检查点确实绑定当前工作区、`coverage_status=covered` 且 review 后没有持久化写入时，才可将其作为可复用检查点返回。无法满足时返回 `review_checkpoint=null` 和真实阻塞原因。
+- 只有检查点确实绑定当前工作区、`coverage_status=covered` 且 review 后没有持久化写入时，才可将其作为可复用检查点返回。无法满足时返回 `status=blocked`、`review_checkpoint=null` 和真实阻塞原因，仍按台账统计未解决项。
 - finding 必须保留稳定 fingerprint、状态、严重度、位置和摘要；`unresolved_count` 必须等于所有待修复、需要决策、需要澄清和阻塞项的数量。
 - 顶层必须携带本次 review 实际使用的完整 `requirements_snapshot` 及其 `requirement_digest`，使后续 Supervisor 能原样恢复需求基线；不得只输出 digest 或重新概括需求。
 - 顶层必须携带 `alignment_directive`、`alignment_directive_status` 和 `alignment_resolution_evidence`。未收到指令时只能是 `null + not_applicable + null`；收到指令时逐字回显，状态只能是 `resolved|unresolved` 且证据非空。存在未解决指令时不得返回 `status=complete`，即使最后累计 review 没有 actionable finding。
 - 中文台账状态到机器 finding 状态只能使用 handoff contract 的固定映射；`已修复` 与 `已修复-未验证` 只留在人类台账，不得伪装成当前未终结 finding。
-- 已有上游完整 review 检查点、但所有 finding 经独立核对均不成立且没有持久化修改时，可以复用该检查点：必须保留其完整 fingerprint 集合、severity 和 location，只把对应状态改为 `not_actionable`、`not_introduced`、`out_of_scope` 或 `low_signal`；不得用空 findings 冒充重新 review 后的 clean 检查点。
+- 已核验父级初审或完整子检查点、但所有 finding 经独立核对均不成立且没有持久化修改时，复用该审查并按子检查点格式返回，必须保留其完整 fingerprint 集合、severity 和 location，只把对应状态改为 `not_actionable`、`not_introduced`、`out_of_scope` 或 `low_signal`；不得用空 findings 冒充重新 review 后的 clean 检查点。
 - `test_mode`、`test_mode_reason`、`exit_test_count`、`exit_test_status`、`exit_test_skip_reason` 和 `validation_status` 仍只描述本次调用自己的退出验证，不得替上层汇总或改写。
 
 这份交接允许上层在完全相同的 diff 状态下直接复用本 Skill 的累计 review；它不授权本 Skill 突破五轮上限。是否开启下一个五轮窗口由上层决定。
