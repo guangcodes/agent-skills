@@ -1,13 +1,15 @@
-"""Plan one independent review at a time from verified, normalized evidence."""
+"""Plan independent reviews from verified, normalized evidence."""
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 from functools import lru_cache
 
 BUDGET = 48000
 MAX_ITEMS = 12
+MAX_JOBS = 4
 MAX_ATTEMPTS = 4  # Initial review plus three supplements
 SMALL_BYTES = BUDGET // 4
 CROSS = ("shared", "callers", "permissions", "data", "transactions", "rules")
@@ -21,6 +23,15 @@ def inventory(snapshot):
             or sorted({p for p, _ in expected}) != snapshot["changed_paths"]):
         raise ValueError("inventory does not match cumulative scope")
     return entries
+
+
+def evidence_entry(entry):
+    # Hunk offsets are packing hints derived from the already-bound patch.
+    return {key: value for key, value in entry.items() if key != "boundaries"}
+
+
+def evidence_snapshot(snapshot):
+    return dict(snapshot, inventory=[evidence_entry(e) for e in snapshot["inventory"]])
 
 
 @lru_cache(maxsize=1024)
@@ -43,7 +54,9 @@ def paths(values):
 def invalidate(old, after, affected):
     before = inventory(old["snapshot"])
     dirty = set(paths(affected))
-    changed = {key for key in before.keys() | after.keys() if before.get(key) != after.get(key)}
+    changed = before.keys() ^ after.keys()
+    changed.update(key for key in before.keys() & after.keys()
+                   if evidence_entry(before[key]) != evidence_entry(after[key]))
     dirty.update(path for path, _ in changed)
     # Reverse evidence dependencies. Legacy related lists have no direction.
     users = {}
@@ -61,12 +74,18 @@ def invalidate(old, after, affected):
     return dirty, changed
 
 
-def fresh(entry):
+def cut_at(entry, start, end):
+    return max((b for b in entry.get("boundaries", ()) if start < b <= end), default=end)
+
+
+def fresh(entry, attempts=0, reason="pending"):
     size = max(1, entry["size"])  # one metadata unit for an empty file
-    for start in range(0, size, BUDGET):
+    start = 0
+    while start < size:
+        end = size if size - start <= BUDGET else cut_at(entry, start, start + BUDGET)
         yield dict(path=entry["path"], layer=entry["layer"], start=start,
-                   end=min(start + BUDGET, size), status="uncovered",
-                   reason="pending", attempts=0)
+                   end=end, status="uncovered", reason=reason, attempts=attempts)
+        start = end
 
 
 def nonempty(value):
@@ -79,7 +98,10 @@ def apply(row, result, source, proof):
         result = {}
     reason = result.get("reason") or "missing independent analysis"
     status = result.get("status")
-    pending = dict(row, attempts=row["attempts"] + 1, reason=reason)
+    gap = result.get("gap")
+    if gap not in ("omitted", "capacity", "uncertain"):
+        gap = "uncertain"
+    pending = dict(row, attempts=row["attempts"] + 1, reason=reason, gap=gap)
     if status not in ("covered", "partial") or not nonempty(result.get("evidence")):
         return [pending]
     try:
@@ -93,6 +115,7 @@ def apply(row, result, source, proof):
         return [dict(pending, reason=str(exc))]
     credited = dict(row, status="covered", evidence=result["evidence"], related=related,
                     reason="reviewed", source=source, proof=proof)
+    credited.pop("gap", None)
     if "path" not in row:
         return [credited if status == "covered" and "ranges" not in result else pending]
     if status == "covered" and "ranges" not in result:
@@ -138,7 +161,8 @@ def refresh_cross(checks, dirty, same_scope):
         deps = check.get("depends_on")
         reuse = (same_scope and key not in ("callers", "rules") and deps
                  and dirty.isdisjoint(paths(deps)))
-        refreshed[key] = check if reuse else cross_check()
+        refreshed[key] = (check if reuse else dict(
+            cross_check(), reason="global scope or evidence dependency changed"))
     return refreshed
 
 
@@ -160,19 +184,24 @@ def restore(snapshot, entries, requirement_digest, previous, impact, in_flight):
         return state
     if "sources" not in previous:
         raise ValueError("replay original receipts before resuming a legacy manifest")
-    if previous["stop"]:
-        raise ValueError("coverage budget exhausted")
     old = previous["snapshot"]
+    same_snapshot = old == snapshot or evidence_snapshot(old) == evidence_snapshot(snapshot)
+    if previous["stop"] and not (
+        in_flight and impact is None and same_snapshot and previous.get("assignments")
+    ):
+        raise ValueError("coverage budget exhausted")
     if previous["requirement_digest"] != requirement_digest or any(
         old[k] != snapshot[k] for k in ("snapshot_contract", "project_root", "baseline_tree")
     ):
         raise ValueError("review binding changed")
-    if old == snapshot and impact is None:
-        state.update(previous, rows=list(previous["rows"]),
+    if same_snapshot and impact is None:
+        state.update(previous, snapshot=snapshot, rows=list(previous["rows"]),
                      cross=dict(previous["cross"]) if previous["cross"] else None)
         return state
     if impact is None:
-        raise ValueError("drift requires explicit impact analysis")
+        # Snapshot deltas are derived here. The caller must still verify the
+        # authorization and assess additional effects before requesting renewal.
+        raise ValueError("snapshot change requires an explicit impact assessment")
     state["modules"] = previous["modules"]
     state["sources"] = previous["sources"]
     state["generation"] = previous["generation"] + 1
@@ -188,20 +217,35 @@ def restore(snapshot, entries, requirement_digest, previous, impact, in_flight):
         state["rows"] = []
     elif any(r["status"] == "covered" or r["attempts"] for r in state["rows"]):
         require_cross(state)
-    # On drift, unchanged layers lose affected evidence but keep outstanding intervals.
+    # Keep attempts on outstanding intervals. If the byte mapping changed
+    # and cannot be proven, conservatively inherit the highest outstanding count.
+    old_rows = {}
+    for row in previous["rows"]:
+        old_rows.setdefault((row["path"], row["layer"]), []).append(row)
     for key, entry in entries.items():
-        if entry["path"] in dirty and (not in_flight or key in changed):
-            state["rows"].extend(fresh(entry))
-    if in_flight:
-        for row in previous["rows"]:
-            if row["path"] in dirty and (row["path"], row["layer"]) not in changed:
+        if entry["path"] not in dirty:
+            continue
+        reason = ("snapshot layer changed" if key in changed
+                  else "impact or evidence dependency changed")
+        prior = old_rows.get(key, ())
+        if key in changed or not prior:
+            attempts = max((r["attempts"] for r in prior if r["status"] != "covered"), default=0)
+            state["rows"].extend(fresh(entry, attempts, reason))
+        else:
+            for row in prior:
                 if row["status"] == "covered":
                     row = dict(path=row["path"], layer=row["layer"], start=row["start"],
-                               end=row["end"], status="uncovered", attempts=0, reason="impact")
+                               end=row["end"], status="uncovered", attempts=0, reason=reason)
                 state["rows"].append(row)
-        outstanding = (*state["rows"], *(state["cross"] or {}).values())
-        if any(r["attempts"] and r["status"] != "covered" for r in outstanding):
-            state["stalled"] = previous["stalled"]
+    changed_paths = {p for p, _ in changed}
+    state["invalidation"] = {
+        path: ("snapshot inventory changed" if path in changed_paths
+               else "impact or evidence dependency changed") for path in sorted(dirty)
+    }
+    outstanding = (*state["rows"], *(state["cross"] or {}).values())
+    if any(r["attempts"] and r["status"] != "covered" for r in outstanding):
+        state["stalled"] = previous["stalled"]
+    if in_flight:
         state["drift"] = previous["drift"] + 1
         state["total_drift"] = previous.get("total_drift", 0) + 1
     return state
@@ -219,8 +263,20 @@ def scope(row, modules):
     return "local:" + group(row, modules) if "path" in row else "cross"
 
 
+def interval_id(row):
+    coordinates = (row["layer"], row["path"], row["start"], row["end"])
+    return hashlib.sha256(json.dumps(coordinates).encode()).hexdigest()
+
+
+def identified_task(task, project_root):
+    serialized = json.dumps([project_root, task], sort_keys=True, separators=(",", ":"))
+    return dict(task, id=hashlib.sha256(serialized.encode()).hexdigest())
+
+
 def merge(state, report, entries):
     task = state.get("next")
+    if "jobs" in state and isinstance(report, dict):
+        task = next((t for t in state["assignments"] if t == report.get("task")), None)
     if (not task or not isinstance(report, dict) or report.get("task") != task
             or not nonempty(report.get("source"))):
         raise ValueError("receipt does not match issued task")
@@ -233,10 +289,35 @@ def merge(state, report, entries):
     if not set(results) <= set(task["items"]):
         raise ValueError("unassigned evidence")
     items = task["items"]
+    if "id" in task:
+        for key, result in results.items():
+            if not isinstance(result, dict):
+                continue
+            row = items[key]
+            if result.get("gap") in ("technical_failure", "approval_denied", "safety_blocked"):
+                raise ValueError("blocked calls do not produce coverage receipts")
+            if "path" in row and result.get("status") == "covered" and "ranges" not in result:
+                results = {**results, key: dict(result, status="uncovered",
+                                                reason="actual reviewed interval is missing")}
+            ranges = result.get("ranges")
+            for span in ranges if isinstance(ranges, list) else ():
+                if (isinstance(span, list) and len(span) == 2 and
+                        all(type(n) is int for n in span) and
+                        ("path" not in row or not row["start"] <= span[0] < span[1] <= row["end"])):
+                    raise ValueError("evidence outside assigned interval")
     progress = False
     gaps = []
     cross = task["mode"] == "cross"
-    for key in items if cross else sorted(items, key=int, reverse=True):
+    if cross:
+        order = list(items)
+    else:
+        indices = ({interval_id(r): i for i, r in enumerate(state["rows"])}
+                   if "id" in task else {key: int(key) for key in items})
+        if any(key not in indices or state["rows"][indices[key]] != row
+               for key, row in items.items()):
+            raise ValueError("issued intervals are no longer outstanding")
+        order = sorted(items, key=indices.__getitem__, reverse=True)
+    for key in order:
         result = results.get(key)
         parts = apply(items[key], result, report["source"], task["hash"])
         progress |= any(p["status"] == "covered" for p in parts)
@@ -244,9 +325,9 @@ def merge(state, report, entries):
         if cross:
             check = state["cross"][key] = parts[0]
             if check["status"] != "covered":
-                gaps.append((check, cause != "capacity", cause))
+                gaps.append((check, cause == "omitted" if "jobs" in state else cause != "capacity", cause))
             continue
-        index = int(key)
+        index = indices[key]
         state["rows"][index:index + 1] = parts
         precise = len(parts) > 1 or (cause == "omitted" and result.get("status") == "uncovered")
         gaps.extend((p, precise and cause != "capacity", cause) for p in parts if p["status"] != "covered")
@@ -257,11 +338,11 @@ def merge(state, report, entries):
         single = batch_full and not cross and len(items) == 1
         divisor = 4 if single and first["attempts"] else 2
         for gap, precise, cause in gaps:
-            if not progress or not precise:
+            if not precise or (not progress and "jobs" not in state):
                 gap["limit"] = max(1, assigned // divisor)
                 if batch_full or cause == "capacity":
                     gap["capacity"] = max(1, min(MAX_ITEMS, len(items)) // 2)
-            elif not cross and "capacity" not in gap:
+            elif (not cross or "jobs" in state) and "capacity" not in gap:
                 gap.pop("limit", None)
             if not cross and "capacity" in gap and gap["attempts"] == MAX_ATTEMPTS - 1:
                 span = gap["end"] - gap["start"]
@@ -285,10 +366,16 @@ def merge(state, report, entries):
     if task["mode"] == "cumulative" and (gaps or report.get("associations_complete") is not True):
         require_cross(state)
     state["drift"] = 0
-    if progress:
-        state["stalled"] = 0
-    elif any(r["attempts"] for r in task["items"].values()):
-        state["stalled"] += 1
+    stalled = int(not progress and any(r["attempts"] for r in items.values()))
+    if "jobs" in state:
+        state["assignments"] = [t for t in state["assignments"] if t != task]
+        wave = state.pop("wave_progress", {"covered": False, "stalled": 0})
+        progress |= wave["covered"]
+        stalled += wave["stalled"]
+        if state["assignments"]:
+            state["wave_progress"] = dict(covered=progress, stalled=stalled)
+            return
+    state["stalled"] = 0 if progress else state["stalled"] + stalled
 
 
 def partition(state, entries):
@@ -343,22 +430,24 @@ def batch(state, pending, entries):
     for i in pending:
         row = rows[i]
         size = row["end"] - row["start"]
-        if len(items) >= count_limit or (len(items) >= MAX_ITEMS and
-                                         not small(len(items) + 1, BUDGET - remaining + size)):
+        if len(items) >= count_limit:
             break
+        if len(items) >= MAX_ITEMS and not small(len(items) + 1, BUDGET - remaining + size):
+            continue
         if items and (size > remaining or attempts != row["attempts"]
-                      or limit != row.get("limit", BUDGET)):
-            break
-        if items and (attempts or capacities) and group(row, groups) != group(first, groups):
+                      or limit != row.get("limit", BUDGET)
+                      or ("jobs" in state and first.get("capacity") != row.get("capacity"))):
+            continue
+        if items and group(row, groups) != group(first, groups):
             if attempts or key in capacities or scope(row, groups) in capacities:
-                break
+                continue
         if size > remaining:
             # Only split the first item, so IDs of issued rows stay stable.
-            cut = row["start"] + remaining
+            cut = cut_at(entries[row["path"], row["layer"]], row["start"], row["start"] + remaining)
             rows[i:i + 1] = [dict(row, end=cut), dict(row, start=cut)]
             # Only cuts originating from a full unit can teach a byte budget.
             rows[i + 1].pop("capacity_cut", None)
-            if size == full_size(row, entries) or remaining == byte_limit < BUDGET:
+            if size == full_size(row, entries) or cut - row["start"] == byte_limit < BUDGET:
                 rows[i].setdefault("capacity_cut", "items")
             items[str(i)] = rows[i]
             break
@@ -367,22 +456,98 @@ def batch(state, pending, entries):
     return items
 
 
-def plan(snapshot, requirement_digest, previous=None, report=None, impact=None, modules=None, chains=None):
+def assignments(state, entries, mode, items):
+    def task(mode, items):
+        if mode != "cross":
+            items = {interval_id(row): row for row in items.values()}
+        return identified_task(dict(mode=mode, hash=state["snapshot"]["diff_hash"],
+                                    generation=state["generation"],
+                                    requirements=state["requirement_digest"], items=items),
+                               state["snapshot"]["project_root"])
+
+    tasks = [task(mode, items)]
+    if mode == "batch":
+        assigned = set(tasks[0]["items"])
+        for _ in range(1, state["jobs"]):
+            remaining = [i for i, row in enumerate(state["rows"])
+                         if row["status"] != "covered" and interval_id(row) not in assigned]
+            if not remaining:
+                break
+            items = batch(state, remaining, entries)
+            tasks.append(task(mode, items))
+            assigned.update(tasks[-1]["items"])
+    return tasks
+
+
+def plan(snapshot, requirement_digest, previous=None, report=None, impact=None, modules=None, chains=None,
+         jobs=None, dispatch=None):
     if not re.fullmatch("[0-9a-f]{64}", requirement_digest):
         raise ValueError("invalid requirement digest")
     entries = inventory(snapshot)
     state = restore(snapshot, entries, requirement_digest, previous, impact, report is not None)
+    configured = previous.get("jobs") if previous else jobs
+    if configured is not None:
+        if not 1 <= configured <= MAX_JOBS or (jobs is not None and jobs != configured):
+            raise ValueError("keep the original concurrency limit (1 to 4)")
+        state["jobs"] = configured
+        state.setdefault("assignments", [])
+        state.setdefault("paused", previous.get("paused", False) if previous else False)
+        if dispatch is not None:
+            state["paused"] = dispatch == "pause"
+    elif dispatch is not None or jobs is not None:
+        raise ValueError("legacy serial manifests use the original resume protocol")
     if report is not None and impact is None:
         merge(state, report, entries)
     if modules is not None and modules != state["modules"]:
+        if state.get("assignments"):
+            raise ValueError("cannot change grouping while assignments are outstanding")
         state.pop("capacities", None)
         state["modules"] = modules
+    terminal = state.get("stop")
+    issued = state.get("next")
     pending = partition(state, entries)
-    if pending:
-        if chains:
+    outstanding = [state["rows"][i] for i in pending] + list((state["cross"] or {}).values())
+    if terminal:
+        state["stop"] = terminal
+    elif state["drift"] >= 2 or state.get("total_drift", 0) >= 3:
+        state["stop"] = "unstable_snapshot"
+    elif state["stalled"] >= 2:
+        state["stop"] = "no_progress"
+    elif not state.get("assignments") and any(
+        r["status"] != "covered" and r["attempts"] >= MAX_ATTEMPTS for r in outstanding
+    ):
+        state["stop"] = "supplements_exhausted"
+    if state["stop"]:
+        return state
+    if chains:
+        if pending:
             raise ValueError("finish local review before assigning cross-module chains")
-        items = batch(state, pending, entries)
-        if len(items) < len(pending):
+        require_cross(state)
+        for chain in chains:
+            category, _, name = chain.partition("/")
+            if category not in CROSS or not nonempty(name):
+                raise ValueError("expected category/chain")
+            state["cross"].setdefault(chain, cross_check())
+    if state.get("assignments"):
+        if not state["paused"]:
+            state["next"] = state["assignments"][0]
+        return state
+    if state.get("paused"):
+        return state
+    if "jobs" not in state and issued and report is None and modules is None and not chains:
+        # A legacy serial resume keeps its issued task even if new packing
+        # hints are available. New assignments can use them after receipt.
+        state["next"] = issued
+        return state
+    if pending:
+        size = sum(state["rows"][i]["end"] - state["rows"][i]["start"] for i in pending)
+        if ("jobs" in state and state["cross"] is None and
+                not any(state["rows"][i]["attempts"] for i in pending) and
+                (small(len(pending), size) or (len(pending) <= MAX_ITEMS and size <= BUDGET))):
+            items = {str(i): state["rows"][i] for i in pending}
+        else:
+            items = batch(state, pending, entries)
+        if len(items) < len(pending) or any(state["rows"][i]["attempts"] for i in pending):
             require_cross(state)
         mode = "batch" if state["cross"] else "cumulative"
     else:
@@ -390,20 +555,21 @@ def plan(snapshot, requirement_digest, previous=None, report=None, impact=None, 
             require_cross(state)
         if state["cross"] and not set(CROSS) <= state["cross"].keys():
             raise ValueError("incomplete cross-module checklist")
-        for chain in chains or ():
-            category, _, name = chain.partition("/")
-            if category not in CROSS or not nonempty(name):
-                raise ValueError("expected category/chain")
-            state["cross"].setdefault(chain, cross_check())
         mode = "cross"
         items = {}
-        for key, check in (state["cross"] or {}).items():
+        checks = (state["cross"] or {}).items()
+        if "jobs" in state:
+            checks = sorted(checks, key=lambda pair: -pair[1]["attempts"])
+        for key, check in checks:
             if check["status"] != "covered":
                 if not items:
+                    first = check
                     limit = check.get("limit", MAX_ITEMS)
                     learned = state.get("capacities", {}).get("cross", [MAX_ITEMS])[0]
                     count_limit = item_limit(check, limit, learned, state["stalled"])
-                elif check.get("limit", MAX_ITEMS) != limit:
+                elif (check.get("limit", MAX_ITEMS) != limit or
+                      ("jobs" in state and (check["attempts"], check.get("capacity")) !=
+                       (first["attempts"], first.get("capacity")))):
                     continue
                 items[key] = check
                 if len(items) == count_limit:
@@ -411,13 +577,9 @@ def plan(snapshot, requirement_digest, previous=None, report=None, impact=None, 
         if not items:
             state["coverage_status"] = "covered"
             return state
-    outstanding = state["cross"].values() if mode == "cross" else items.values()
-    if state["drift"] >= 2 or state.get("total_drift", 0) >= 3:
-        state["stop"] = "unstable_snapshot"
-    elif state["stalled"] >= 2:
-        state["stop"] = "no_progress"
-    elif any(item["status"] != "covered" and item["attempts"] >= MAX_ATTEMPTS for item in outstanding):
-        state["stop"] = "supplements_exhausted"
+    if "jobs" in state:
+        state["assignments"] = assignments(state, entries, mode, items)
+        state["next"] = state["assignments"][0]
     else:
         state["next"] = dict(mode=mode, hash=snapshot["diff_hash"], generation=state["generation"],
                              requirements=requirement_digest, items=items)
@@ -437,4 +599,9 @@ if __name__ == "__main__":
     parser.add_argument("requirement_digest")
     for name in ("previous", "report", "impact", "modules", "chains"):
         parser.add_argument("--" + name, type=read_json)
-    print(json.dumps(plan(**vars(parser.parse_args())), ensure_ascii=True))
+    parser.add_argument("--jobs", type=int, choices=range(1, MAX_JOBS + 1))
+    parser.add_argument("--dispatch", choices=("pause", "resume"))
+    options = parser.parse_args()
+    if options.jobs is None and options.previous is None:
+        options.jobs = MAX_JOBS
+    print(json.dumps(plan(**vars(options)), ensure_ascii=True))

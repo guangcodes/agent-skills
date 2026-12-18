@@ -215,7 +215,9 @@ def compute_workspace_digest(root: Path, paths: dict[str, Any], inventory=None, 
                 if not chunk:
                     raise ValueError(f"missing {layer} patch for {name}")
                 inventory.append(dict(path=name, layer=layer, size=len(chunk),
-                                      digest=hashlib.sha256(chunk).hexdigest()))
+                                      digest=hashlib.sha256(chunk).hexdigest(),
+                                      boundaries=[m.start() for m in re.finditer(
+                                          rb"(?m)^(?:\x1b\[[0-9;]*m)*@@ ", chunk)]))
         return patch
 
     committed = layer_diff("committed", paths["baseline_tree"], "HEAD")
