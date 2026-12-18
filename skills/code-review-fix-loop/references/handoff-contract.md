@@ -29,6 +29,12 @@
 - 父级初审仅适用于首个窗口。确认 `latest_review_result` 的 `review_complete=true`、`coverage_status=covered`，保留原 findings。用父级 `baseline_tree` 和本窗口 `fix_window_started.diff_files` 核对基线和完整路径，初审 `reviewed_diff_hash`、`active_fix_input_diff_hash` 和当前 v1 快照的 `diff_hash` 必须一致。初审对象无需重复携带子检查点字段。
 - 后续窗口必须核对完整子检查点的 source、覆盖、snapshot contract、baseline、完整路径和含 HEAD 的 hash，不得退回初审规则。
 
+## 累计覆盖证据
+
+按 [覆盖清单](coverage.md) 在工作树外保留独立的 `coverage.json` 及原始批次结果。清单和限制记录随报告提供，保持下列 Supervisor schema 和 checkpoint 摘要算法不变。父级已验收的完整审查可按上节整体复用，按路径和层引用该绑定并注明证据粒度，不推造具体行或关联证据。缺少分项证据的整体结果在源码变化后不能拆分复用。
+
+按覆盖清单验收后，将各批去重后的 findings 合入一个 `review_complete=true` 检查点。只复制最终规范快照字段，禁止拼接 hash。任何缺口、待补审或受限未读改动都不能交接为 covered。被禁止的验证只影响相应验证证据，不能使审查失效或补足审查。
+
 ## skill-result.json
 
 ```json
@@ -80,7 +86,7 @@
 - `fix_rounds` 为 `0`–`5`；`unresolved_count` 按去重后的台账统计待修复、需要决策、需要澄清和阻塞项。有检查点时必须等于其中 `actionable`、`needs_decision`、`needs_clarification`、`blocked` 的总数。
 - `coverage_status` 使用 `covered`、`partial`、`uncovered`。增量结果最多为 `partial`，不得写入 checkpoint。完成和可续接的轮次耗尽都必须有当前完整累计审查的 `covered` 检查点；无法形成时使用 `status=blocked` 和 `review_checkpoint=null`，仍按台账计数，上层停止续接。
 - `complete` 只和 `converged + unresolved_count=0` 配对；可续接的轮次耗尽只和 `incomplete + max_fix_rounds_reached + fix_rounds=5` 配对。
-- 自行审查时用 `workspace-snapshot.py --baseline <review_baseline>` 在最后全量 review 前后采集稳定快照。零修改复用父级审查时保留原始绑定，用同一助手复算一致后输出完整子检查点，不能用增量快照补齐。
+- 自行审查时用 `workspace-snapshot.py --baseline <review_baseline>` 在每个独立批次前后采集稳定快照。零修改复用父级审查时保留原始绑定，用同一助手复算一致后输出完整子检查点，不能用增量快照补齐。
 - 退出验证字段遵守主 Skill 的一次性阶段规则；执行时 skip reason 为 null，跳过时使用标准原因。
 
 ## Finding 状态映射

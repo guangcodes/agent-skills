@@ -171,6 +171,8 @@ assert_contains '连续两轮出现同一根因' "$skill_dir/SKILL.md" 'repeated
 assert_contains '所依赖的审查证据失效' "$skill_dir/SKILL.md" 'invalid evidence requires a full review'
 assert_contains '立即对稳定快照回退全量' "$skill_dir/SKILL.md" 'uncertain impact triggers full fallback'
 assert_contains '同一快照的增量、回退和收尾全量只算一个检查点' "$skill_dir/SKILL.md" 'same-state fallback cannot trip the repeated-finding breaker'
+assert_contains '增量回执不传给 review_coverage.py' "$skill_dir/SKILL.md" 'incremental budgets stay separate'
+assert_contains 'associations_complete' "$skill_dir/references/coverage.md" 'cumulative needs explicit association evidence'
 assert_contains '接受增量结果只记 `partial`' "$skill_dir/SKILL.md" 'incremental evidence never establishes full coverage'
 assert_contains '`fix_window_started.diff_files`' "$handoff_contract" 'initial review binds paths from the active window'
 assert_contains '`active_fix_input_diff_hash`' "$handoff_contract" 'initial review binds the verified window input hash'
@@ -226,6 +228,16 @@ assert_dry_run_contains 'uncommitted requests affirmative coverage' "$coverage_p
 assert_dry_run_contains 'base requests affirmative coverage' "$coverage_prompt" base "$base_branch"
 assert_dry_run_contains 'commit requests affirmative coverage' "$coverage_prompt" commit HEAD
 assert_dry_run_contains 'cumulative requests affirmative coverage' "$coverage_prompt" cumulative HEAD
+for mode in batch cross; do
+  assert_rejects "$mode needs assignments" "$mode" HEAD
+  assert_rejects "$mode rejects path overrides" --context facts "$mode" HEAD allowed.txt
+  assert_rejects "$mode rejects allowlists" --scope-file "$scope_file" --context facts "$mode" HEAD
+done
+assert_dry_run_contains 'cross limits supplements' 'outstanding' --context facts cross HEAD
+assert_dry_run_contains 'cross verifies reuse boundaries' 're-enumerate' --context facts cross HEAD
+assert_dry_run_contains 'cumulative includes relationship checks' 'transactions' cumulative HEAD
+assert_dry_run_contains 'base requires association evidence' 'all\ associations\ were\ reviewed' base "$base_branch"
+assert_dry_run_contains 'cross checks transactions' 'transactions' --context facts cross HEAD
 assert_rejects 'incremental requires batch evidence' incremental HEAD
 assert_rejects 'incremental rejects blank context' --context '   ' incremental HEAD
 assert_rejects 'incremental rejects missing baseline' --context facts incremental
@@ -298,6 +310,17 @@ fi
 
 baseline=$(git rev-parse 'HEAD^{tree}')
 git add allowed.txt && git commit -qm feature || exit 1
+for mode in batch cross; do
+  if PATH="$mock_bin:$PATH" MOCK_ARGS_FILE="$reviewer_args" "$wrapper" --quiet-events --output "$quiet_result" --context facts "$mode" "$baseline" >/dev/null &&
+    grep -Fq "frozen baseline tree $baseline" "$reviewer_args" &&
+    grep -Fq 'Never certify cumulative coverage' "$reviewer_args" &&
+    grep -Fq 'concrete behavior and code evidence' "$reviewer_args" &&
+    grep -Fxq 'read-only' "$reviewer_args"; then
+    pass "$mode preserves baseline, evidence and sandbox constraints"
+  else
+    fail "$mode reviewer contract"
+  fi
+done
 printf 'another edit\n' >allowed.txt
 git add docs/nested.txt
 printf 'new\n' >new.txt
@@ -306,6 +329,7 @@ if (cd docs && PATH="$mock_bin:$PATH" MOCK_ARGS_FILE="$reviewer_args" "$wrapper"
   grep -Fxq 'mode=incremental' "${quiet_result}.metrics" &&
   grep -Fxq 'read-only' "$reviewer_args" &&
   grep -Fq "frozen baseline tree $baseline" "$reviewer_args" &&
+  grep -Fq 'review only those gaps and their impacts' "$reviewer_args" &&
   grep -Fq 'direct dependencies and callers' "$reviewer_args" &&
   grep -Fq 'other entry points and independent implementations' "$reviewer_args" &&
   grep -Fq 'original triggers and look for regressions' "$reviewer_args" &&
@@ -380,6 +404,8 @@ if [[ $stale_status -ne 0 ]] &&
 else
   fail 'wrapper rejects successful reviewer exits without a fresh result'
 fi
+
+"${AGENT_SKILLS_PYTHON:-python3}" "$skill_dir/scripts/test_review_coverage.py" || fail 'coverage scheduling tests'
 
 if (( failures > 0 )); then
   printf '%d contract test(s) failed\n' "$failures" >&2
