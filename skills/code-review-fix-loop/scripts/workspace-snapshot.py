@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import stat
 import subprocess
 from pathlib import Path, PurePosixPath
@@ -80,7 +81,7 @@ def resolve_tree(root: Path, revision: str) -> str:
         raise ValueError(f"cannot resolve review baseline tree: {revision}") from exc
 
 
-def collect_workspace_paths(root: Path, baseline_tree: str) -> dict[str, Any]:
+def collect_workspace_paths(root: Path, baseline_tree: str, *, order=None) -> dict[str, Any]:
     head = current_head(root)
     resolved_baseline = resolve_tree(root, baseline_tree)
     committed_raw = run_git(
@@ -116,18 +117,15 @@ def collect_workspace_paths(root: Path, baseline_tree: str) -> dict[str, Any]:
     )
     untracked_raw = run_git(root, "ls-files", "--others", "--exclude-standard", "-z")
 
-    def decode_paths(raw: bytes) -> list[str]:
-        return sorted(
-            {
-                normalize_repo_path(os.fsdecode(item))
-                for item in raw.split(b"\0")
-                if item
-            }
-        )
+    def decode_paths(raw: bytes, layer=None) -> list[str]:
+        names = [normalize_repo_path(os.fsdecode(item)) for item in raw.split(b"\0") if item]
+        if order is not None and layer:
+            order[layer] = names  # Git patch order can differ under diff.orderFile.
+        return sorted(set(names))
 
-    committed_paths = decode_paths(committed_raw)
-    staged_paths = decode_paths(staged_raw)
-    unstaged_paths = decode_paths(unstaged_raw)
+    committed_paths = decode_paths(committed_raw, "committed")
+    staged_paths = decode_paths(staged_raw, "staged")
+    unstaged_paths = decode_paths(unstaged_raw, "unstaged")
     untracked_paths = decode_paths(untracked_raw)
     return {
         "baseline_tree": resolved_baseline,
@@ -190,40 +188,39 @@ def read_screened_diff(
     return run_git(root, *diff_args, "--", *literal_pathspecs)
 
 
-def compute_workspace_digest(root: Path, paths: dict[str, Any]) -> str:
+def compute_workspace_digest(root: Path, paths: dict[str, Any], inventory=None, order=None) -> str:
     reject_changed_gitlinks(
         paths["changed_paths"],
         tracked_gitlink_paths(root, paths["baseline_tree"]),
     )
-    committed = read_screened_diff(
-        root,
-        (
-            "diff",
-            "--ignore-submodules=none",
-            "--no-renames",
-            "--binary",
-            paths["baseline_tree"],
-            "HEAD",
-        ),
-        paths["committed_paths"],
-    )
-    staged = read_screened_diff(
-        root,
-        (
-            "diff",
-            "--ignore-submodules=none",
-            "--cached",
-            "--no-renames",
-            "--binary",
-            "HEAD",
-        ),
-        paths["staged_paths"],
-    )
-    unstaged = read_screened_diff(
-        root,
-        ("diff", "--ignore-submodules=none", "--no-renames", "--binary"),
-        paths["unstaged_paths"],
-    )
+    def layer_diff(layer, *revisions):
+        args = ("diff", "--ignore-submodules=none", "--no-renames", "--binary", *revisions)
+        patch = read_screened_diff(root, args, paths[layer + "_paths"])
+        if inventory is not None:
+            names = order[layer]
+            # A type change emits adjacent deletion and creation sections
+            # with identical headers. Literal pathspecs can match descendants.
+            starts = []
+            previous_header = None
+            # Forced Git colors belong to the patch bytes and the v1 digest.
+            for header in re.finditer(rb"(?m)^(?:\x1b\[[0-9;]*m)*diff --git .*", patch):
+                if header.group() != previous_header:
+                    starts.append(header.start())
+                    previous_header = header.group()
+            if len(starts) != len(names) or (patch and starts[:1] != [0]):
+                raise ValueError(f"cannot inventory {layer} diff")
+            starts.append(len(patch))
+            chunks = (patch[a:b] for a, b in zip(starts, starts[1:]))
+            for name, chunk in zip(names, chunks):
+                if not chunk:
+                    raise ValueError(f"missing {layer} patch for {name}")
+                inventory.append(dict(path=name, layer=layer, size=len(chunk),
+                                      digest=hashlib.sha256(chunk).hexdigest()))
+        return patch
+
+    committed = layer_diff("committed", paths["baseline_tree"], "HEAD")
+    staged = layer_diff("staged", "--cached", "HEAD")
+    unstaged = layer_diff("unstaged")
     digest = hashlib.sha256()
     digest.update(b"baseline\0")
     digest.update(paths["baseline_tree"].encode("ascii"))
@@ -239,34 +236,33 @@ def compute_workspace_digest(root: Path, paths: dict[str, Any]) -> str:
         metadata = (root / relative).lstat()
         if not stat.S_ISREG(metadata.st_mode):
             raise ValueError(f"untracked path is not a regular file: {relative}")
+        fields = dict(mode=metadata.st_mode, size=metadata.st_size,
+                      mtime_ns=metadata.st_mtime_ns, ctime_ns=metadata.st_ctime_ns)
+        if inventory is not None:
+            # Keep the existing tuple digest for recorded untracked entries.
+            fingerprint = hashlib.sha256(str(tuple(fields.values())).encode()).hexdigest()
+            inventory.append(dict(path=relative, layer="untracked", size=fields["size"], digest=fingerprint))
         digest.update(b"untracked-metadata\0")
         digest.update(relative.encode("utf-8", errors="surrogateescape"))
         digest.update(b"\0")
-        digest.update(
-            json.dumps(
-                {
-                    "mode": stat.S_IFMT(metadata.st_mode) | stat.S_IMODE(metadata.st_mode),
-                    "size": metadata.st_size,
-                    "mtime_ns": metadata.st_mtime_ns,
-                    "ctime_ns": metadata.st_ctime_ns,
-                },
-                sort_keys=True,
-            ).encode()
-        )
+        digest.update(json.dumps(fields, sort_keys=True).encode())
     return digest.hexdigest()
 
 
-def compute_workspace_snapshot(root: Path, baseline_tree: str) -> dict[str, Any]:
+def compute_workspace_snapshot(root: Path, baseline_tree: str, *, inventory=False) -> dict[str, Any]:
     paths = collect_workspace_paths(root, baseline_tree)
     first_digest = compute_workspace_digest(root, paths)
-    confirmed_paths = collect_workspace_paths(root, paths["baseline_tree"])
+    order = {} if inventory else None
+    confirmed_paths = collect_workspace_paths(root, paths["baseline_tree"], order=order)
     if confirmed_paths != paths:
         raise ValueError("workspace paths changed while computing snapshot")
-    second_digest = compute_workspace_digest(root, confirmed_paths)
+    entries = [] if inventory else None
+    second_digest = compute_workspace_digest(root, confirmed_paths, entries, order)
     final_paths = collect_workspace_paths(root, paths["baseline_tree"])
     if final_paths != confirmed_paths or second_digest != first_digest:
         raise ValueError("workspace contents changed while computing snapshot")
     return {
+        **({"inventory": entries} if inventory else {}),
         "snapshot_contract": SNAPSHOT_CONTRACT,
         "project_root": str(root),
         "baseline_tree": paths["baseline_tree"],
@@ -285,10 +281,11 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--project-root", type=Path, required=True)
     parser.add_argument("--baseline", required=True)
+    parser.add_argument("--inventory", action="store_true")
     args = parser.parse_args()
     try:
         root = resolve_git_root(args.project_root)
-        snapshot = compute_workspace_snapshot(root, args.baseline)
+        snapshot = compute_workspace_snapshot(root, args.baseline, inventory=args.inventory)
     except (OSError, ValueError) as exc:
         print(json.dumps({"error": str(exc)}, ensure_ascii=True, sort_keys=True))
         return 2

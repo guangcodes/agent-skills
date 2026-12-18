@@ -1,4 +1,4 @@
 interface:
   display_name: "Code Review Fix Loop"
   short_description: "初审全量、中间增量复审、最终全量累计审查的本地修复闭环"
-  default_prompt: "使用 $code-review-fix-loop 核实本地 review findings，按根因集中修复。冻结基线和需求，复用有效全量初审，每批独立只读复审，中间增量，证据失效或影响不明时回退全量，收尾或第五批必须覆盖完整累计 diff。轮内不自行测试，收敛或达到五轮上限时至多执行一次默认 light 的退出验证，只有我明确要求时才使用 deep。保留风险台账和可交接的完整检查点。"
+  default_prompt: "使用 $code-review-fix-loop 核实本地 review findings，按根因集中修复。冻结基线和需求，复用有效全量初审，每批独立只读复审，大改动按清单分批补审并核对跨模块影响，中间增量，证据失效或影响不明时回退全量，收尾或第五批必须覆盖完整累计 diff。轮内不自行测试，收敛或达到五轮上限时至多执行一次默认 light 的退出验证，只有我明确要求时才使用 deep。保留风险台账和可交接的完整检查点。"

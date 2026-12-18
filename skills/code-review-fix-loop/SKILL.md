@@ -34,6 +34,8 @@ max_fix_rounds = 5
 initial_review_count = 0
 cumulative_review_count = 0
 coverage_status = uncovered
+coverage_manifest = unset
+restrictions = []
 validation_status = unverified
 round_test_mode = none
 test_mode = light
@@ -76,7 +78,7 @@ ledger = []
 
 `round_paths` 记录本批实际修改，含删除、重命名两端和恢复至基线的路径。取各批并集为 `cumulative_changed_paths`，用于退出验证。
 
-需要冻结或交接工作区快照时，始终使用本 Skill 自带的规范助手，不依赖任何 sibling Skill：
+先用各层 `git diff --name-only --no-renames --ignore-submodules=none -z`（冻结 tree 到 HEAD、--cached HEAD、工作区，含重命名两端）及 `git ls-files --others --exclude-standard -z` 清单筛查安全限制，禁止读取的改动按下文单列，禁止先读内容再筛查。需要冻结或交接工作区快照时，始终使用本 Skill 自带的规范助手，不依赖任何 sibling Skill：
 
 ```bash
 python3 <skill-dir>/scripts/workspace-snapshot.py \
@@ -180,13 +182,8 @@ python3 <skill-dir>/scripts/workspace-snapshot.py \
 
 先核对已有独立只读结果。仅当需求快照及摘要一致、原始范围与冻结 tree 一致、审查前后规范快照稳定且仍匹配当前工作区、确实覆盖完整累计 diff、没有后续持久化写入且证据仍有效时，直接复用初审、回退或收尾全量结果。复用不增加审查次数，仍须核实 findings 和纠偏指令。父级初审按[交接契约](references/handoff-contract.md#父级审查输入)核对窗口状态，后续窗口严格核对子检查点。绑定缺失或不符时阻塞，不能补造或用重复初审掩盖。
 
-独立调用缺少有效全量结果时先做全量初审，单独的 finding 只作为线索。用下列命令，初审也可用等价的 `uncommitted`、`base <branch>` 或 `commit <sha>`，前提是解析后的目标与冻结范围完全相同，不遗漏本地层。
-
-```bash
-<skill-dir>/scripts/run-review.sh --quiet-events --output <temp-result> --context "$facts" cumulative <review-baseline>
-```
-
-完整累计 diff 包括冻结基线到 HEAD 的 committed 变化及 staged、unstaged、untracked 各层，即使净变化相消也分别检查。覆盖原触发场景和潜在回归，按需读取关联代码，禁止全仓扫描。只有 reviewer 明确完整覆盖（仅称无新问题不够）且快照稳定，才记录 `last_cumulative_review_diff_hash` 并把 `coverage_status` 设为 `covered`。实际成功初审计入 `initial_review_count`，修复后全量计入 `cumulative_review_count`。全量失败或覆盖不完整则阻塞。
+独立调用缺少有效全量结果时先做全量初审，单独的 finding 只作为线索。初审、回退、预计收尾和第五批统一按 [覆盖清单与调度](references/coverage.md) 执行。小改动优先一次累计审查，初审也可用等价的 `uncommitted`、`base <branch>` 或 `commit <sha>`，前提是解析后的目标与冻结范围完全相同，不遗漏本地层。
+完整累计 diff 包括冻结基线到 HEAD 的 committed 变化及 staged、unstaged、untracked 各层，即使净变化相消也分别检查。覆盖原触发场景和潜在回归，按需读取关联代码，禁止全仓扫描。只有独立证据覆盖全部差异及跨模块关联，快照稳定并复核原始证据后，才记录 `last_cumulative_review_diff_hash` 并把 `coverage_status` 设为 `covered`。实际成功初审计入 `initial_review_count`，修复后全量计入 `cumulative_review_count`。一次完整累计审查只计一次。分批、补审和关联审查均不单独计数。结果有缺口，立即复用有效部分并只补审缺口，不得整轮重跑或直接熔断。所有批次的 findings 随到随记，完整初审通过后进入核实和修复。
 
 ### 增量复审与回退
 
@@ -199,8 +196,8 @@ python3 <skill-dir>/scripts/workspace-snapshot.py \
 - 复用上一份稳定快照、批前后 Git diff 和实际编辑记录，定位各层新增、修改及消失的片段。同路径再改、撤销和未跟踪内容变化不能靠路径集合差或总 hash 还原。增量上下文给出相关路径、符号和前后行为差异，必要时附最小片段。
 - 不得只审 `round_paths` 或使用 `paths` 模式代替增量。沿变化追到直接依赖和调用方、同一业务规则的其他入口、独立实现及对应测试，包括未修改的关联代码。复核原问题、边界场景、同根因遗漏与可能引入的回归。
 - 相关实现、依赖、配置、测试、需求及业务规则未变且能证明仍适用时，复用未受影响的审查和外部验证证据，不因换轮或换 reviewer 重跑。输入变化则撤销受影响的结论并重新核验，外部测试仍由原流程管理。需求变化按交接契约重新冻结，不能沿用旧摘要。
-- 轮间差异或影响范围无法可靠确定、所依赖的审查证据失效、业务规则大范围变化时直接改做全量累计审查。增量 reviewer 返回 `FULL_REVIEW_REQUIRED` 或指出同类不确定性时，保留问题线索，立即对稳定快照回退全量。启动失败、快照漂移、越权或其他覆盖缺失按原熔断规则处理，不能用回退绕过。
-- 每次持久化修改立即撤销当前检查点，覆盖降为 `uncovered`。接受增量结果只记 `partial` 和实际覆盖范围，不更新全量计数或 hash，不生成检查点。
+- 轮间差异或影响范围无法可靠确定、所依赖的审查证据失效、业务规则大范围变化时直接改做全量累计审查。增量 reviewer 返回 `FULL_REVIEW_REQUIRED` 或指出同类不确定性时，保留问题线索，立即对稳定快照回退全量。增量遗漏时仍用 incremental，在 facts 中以 outstanding IDs 标明缺口，仅补审这些项及其关联影响。主流程按本次增量逐项记录次数和进展，执行[同一补审上限](references/coverage.md#驱动-next)，耗尽则停止。无法界定影响时回退累计调度。增量回执不传给 review_coverage.py。启动失败、越权和范围外漂移不得用回退绕过。
+- 每次持久化修改立即撤销当前检查点，清空全量 hash，按覆盖清单撤销受影响证据，余下有效证据最多记 partial。接受增量结果只记 `partial` 和实际覆盖范围，不更新全量计数或 hash，不生成检查点。
 
 ## Reviewer 与验证职责
 
@@ -275,7 +272,7 @@ app-server 初始化遭遇权限拒绝，是外层授权候选；日志数据库
 - 同类失败重复出现且范围没有缩小；
 - 连续两次独立审查检查点的 finding 指纹与相关 diff hash 均未变化。同一快照的增量、回退和收尾全量只算一个检查点，以全量结果为准，不重复计入停滞或同根因复发；
 - 修复持续扩大影响面；
-- reviewer 连续失败或覆盖不完整；
+- reviewer 确认技术阻塞、同一缺口已用完三次补审或连续两次补审无新增有效覆盖。补审期间只按覆盖进展判断停滞，不套用修复轮次、同类失败或 finding 重复条件；
 - 需要生产、远程、凭据或不可逆操作；
 - 需要用户决定产品或数据语义。
 
@@ -301,6 +298,8 @@ app-server 初始化遭遇权限拒绝，是外层授权候选；日志数据库
 外部验证证据：
 未验证边界：
 原生 reviewer：区分增量范围、全量与复用
+覆盖清单：文件和差异范围、批次、复用、跨模块结论、缺口原因和解决建议
+安全限制：分别记录禁止读取和禁止验证的对象、依据与影响
 coverage_status：
 validation_status：
 round_test_mode：
