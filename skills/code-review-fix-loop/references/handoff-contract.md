@@ -22,6 +22,8 @@
 
 只有用户明确指定退出验证模式时，才增加配对的 `test_mode` 与 `test_mode_reason=user:<mode>`；默认 light 不写入这两个字段。对该 object 使用 UTF-8、`ensure_ascii=true`、key 排序且无多余空白的 JSON 编码，再计算 lowercase SHA-256，得到 `requirement_digest`。后续用户要求变化时旧结果不得复用，必须产生新的需求快照。
 
+仅补齐既定范围内的 reviewer 调用许可时，在主流程 restrictions 记录，保持需求摘要不变。若改变原授权边界、需求或范围，按上文重新冻结，不能以恢复为由沿用旧绑定。交接结果本身不授予外发权限。
+
 ## 父级审查输入
 
 用冻结需求及摘要和当前规范快照核对 `begin-fix-window` 已验收的输入，区分两种来源。
@@ -81,6 +83,7 @@
 字段规则：
 
 - `status` 只能是 `complete`、`incomplete`、`blocked`；`exit_reason` 必须非空。
+- 审查未完成时按实际阻塞源填写 `exit_reason`。外发预检未通过用 `review_transfer_blocked`，宿主拒绝用 `review_approval_denied`，wrapper 失败用本次 `failure_kind`，覆盖预算耗尽用清单的 `stop`。原因不明时报告已知事实。保留的中断状态只供原任务恢复，不能作为完整检查点交接。
 - `requirements_snapshot` 必须逐字携带本次循环冻结并用于 review 的完整需求 object；`requirement_digest` 必须由该 object 按上一节规则重新计算得到。后续启动 Supervisor 时直接把这个 object 写为 `requirements.json`，不得从摘要或自然语言重新合成。
 - 未收到上层纠偏指令时，`alignment_directive` 和 `alignment_resolution_evidence` 必须为 `null`，`alignment_directive_status` 必须为 `not_applicable`。收到指令时必须逐字回显，状态只能是 `resolved` 或 `unresolved`，并给出非空解决证据；`status=complete` 只允许与 `resolved` 配对。
 - `fix_rounds` 为 `0`–`5`；`unresolved_count` 按去重后的台账统计待修复、需要决策、需要澄清和阻塞项。有检查点时必须等于其中 `actionable`、`needs_decision`、`needs_clarification`、`blocked` 的总数。
