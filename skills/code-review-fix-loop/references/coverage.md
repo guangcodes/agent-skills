@@ -23,6 +23,8 @@ python3 review_coverage.py before.json "$requirement_digest" >coverage.json
 
 ## 驱动 next
 
+每次启动遵守[外发授权与宿主审批](../SKILL.md#外发授权与宿主审批)。启动前被拒时保留原清单，不用空回执模拟遗漏。恢复时若发生漂移，下文与 `--impact` 配套的空对象只标记漂移，不计为回执。
+
 1. 读取 next.mode 和 next.items。每次重新采集 before，核对与清单 snapshot 完全一致。用原只读 wrapper 执行 `run-review.sh --quiet-events --output "$unique_result" --context "$facts" "$mode" "$tree"`。facts 附脱敏的 ID、路径、层、范围和必要关联事实，补审时明确缩小目标及遗漏原因，不附既有裁决。batch 仅审指定累计片段及其影响，不能改用 paths。cross 在所有局部覆盖后独立核对公共实现、调用链、权限、数据一致性、事务及业务规则，提供模块边界、关键符号和跨批入口；要求逐链说明证据或不适用依据。跨模块遗漏只补缺失链路，保留其余证据，全部链路核齐后才能接受 cross。空 diff 也要独立确认范围及恢复基线的影响。
 2. 立即以相同参数采集 after.json。只接受成功且前后规范快照一致的独立结果。核实原文中的覆盖声明、具体代码行为和关联路径，核对每项实际范围和限制。读过、命令成功、无 finding、笼统自称全覆盖均不够。所有 findings 汇入同一台账。主流程将核实过的证据正规化为 report.json，task **原样复制本次 next**，source 指向唯一原始结果及双快照，results 按 ID 记录。例如某个 ID 的值为
    ```json

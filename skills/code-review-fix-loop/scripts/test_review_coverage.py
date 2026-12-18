@@ -47,6 +47,32 @@ class GitCoverage(unittest.TestCase):
     def snapshot(self):
         return capture(self.root, self.base, inventory=True)
 
+    def test_resume_after_denied_launch(self):
+        for name in "abcd":
+            self.write(name)
+        state = advance(plan(self.snapshot(), REQ),
+                        {"0": covered("b"), "1": covered(), "2": covered()})
+        # Host denial yields no receipt. Reload the last persisted manifest.
+        saved = json.loads(json.dumps(state))
+        resumed = plan(self.snapshot(), REQ, saved)
+        self.assertEqual(resumed, state)
+        cross = advance(resumed)
+        self.assertEqual(cross["next"]["mode"], "cross")
+        self.assertEqual(plan(self.snapshot(), REQ, cross), cross)
+        self.assertEqual(advance(cross)["coverage_status"], "covered")
+
+        self.write("b", "changed while awaiting consent")
+        snap = self.snapshot()
+        self.assertRaises(ValueError, plan, snap, REQ, saved)
+        renewed = plan(snap, REQ, saved, report={}, impact=[])
+        self.assertEqual(renewed["sources"], saved["sources"])
+        self.assertEqual(renewed["drift"], 1)
+        self.assertEqual(renewed["files"], dict(a="uncovered", b="uncovered",
+                                               c="covered", d="uncovered"))
+        self.assertEqual(next(r["attempts"] for r in renewed["rows"] if r["path"] == "d"), 1)
+        self.assertRaises(ValueError, plan, snap, REQ, renewed,
+                          dict(task=saved["next"], source="stale", results={}))
+
     def test_small_one_review_all_layers_cancel(self):
         self.write("core", "committed")
         self.git("commit", "-qam", "feature")
