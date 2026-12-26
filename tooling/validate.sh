@@ -40,6 +40,8 @@ if [[ ! -f "$plugin_validator" ]]; then
   printf 'official Plugin validator not found; packages were still materialized\n' >&2
 fi
 
+"$python_bin" -m unittest discover -s "$repo_root/skills/worktree-handoff/tests" -p 'test_*.py'
+node --test "$repo_root/skills/tailwind-diagnostics/tests/"*.test.mjs
 node --test "$repo_root/skills/sonar-fix-local/tests/"*.test.mjs
 
 printf 'agent-skills validation passed\n'

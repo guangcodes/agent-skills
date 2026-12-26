@@ -31,6 +31,9 @@
       "path": "skills/review-fix-alignment-supervisor",
       "category": "code-quality",
       "origin": "self-authored",
+      "provenance": "Self-authored read-only alignment checks for local review checkpoints.",
+      "discovery": "implicit-or-explicit",
+      "runtime_requirements": ["Python 3", "Git"],
       "portability": "codex-specific",
       "renamed_from": ["local-diff-quality-supervisor"],
       "depends_on": ["code-review-fix-loop"],
@@ -63,6 +66,54 @@
         "Project-specific dependencies and coverage tools"
       ],
       "portability": "codex-specific",
+      "depends_on": [],
+      "bundles": []
+    },
+    {
+      "name": "tailwind-diagnostics",
+      "path": "skills/tailwind-diagnostics",
+      "category": "code-quality",
+      "origin": "self-authored",
+      "provenance": "Per-document LSP client for the official Tailwind CSS language server.",
+      "discovery": "implicit-or-explicit",
+      "runtime_requirements": ["Node.js >=22", "Git", "Project Tailwind CSS", "@tailwindcss/language-server"],
+      "portability": "portable",
+      "depends_on": [],
+      "bundles": []
+    },
+    {
+      "name": "worktree-handoff",
+      "path": "skills/worktree-handoff",
+      "category": "delivery",
+      "origin": "self-authored",
+      "provenance": "Local Git worktree handoff with relative-path verification.",
+      "discovery": "implicit-or-explicit",
+      "runtime_requirements": ["Python 3.9+", "Git", "POSIX filesystem"],
+      "portability": "portable",
+      "depends_on": [],
+      "bundles": []
+    },
+    {
+      "name": "decision-handoff",
+      "path": "skills/decision-handoff",
+      "category": "collaboration",
+      "origin": "self-authored",
+      "provenance": "Decision consolidation and copyable handoff prompts.",
+      "discovery": "implicit-or-explicit",
+      "runtime_requirements": [],
+      "portability": "portable",
+      "depends_on": [],
+      "bundles": []
+    },
+    {
+      "name": "local-manual-test",
+      "path": "skills/local-manual-test",
+      "category": "testing",
+      "origin": "self-authored",
+      "provenance": "Implementation-based local manual acceptance workflow.",
+      "discovery": "implicit-or-explicit",
+      "runtime_requirements": ["Git", "Target project development tools as needed"],
+      "portability": "portable",
       "depends_on": [],
       "bundles": []
     }

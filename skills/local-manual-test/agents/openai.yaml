@@ -1,0 +1,4 @@
+interface:
+  display_name: "本地手测"
+  short_description: "核对实际代码、环境和角色权限，制定可复现的本地手工验收步骤"
+  default_prompt: "使用 $local-manual-test 只读核实当前实现和环境，给出本地手工验收步骤与预期结果。"
