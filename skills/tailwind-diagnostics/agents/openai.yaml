@@ -1,0 +1,4 @@
+interface:
+  display_name: "Tailwind 诊断"
+  short_description: "逐文件核对 Tailwind CSS IntelliSense 诊断并验证修复"
+  default_prompt: "使用 $tailwind-diagnostics 检查本项目全部适用文件的 Tailwind 诊断，列出缺失回执和告警。"

@@ -24,11 +24,11 @@ description: Use only when the user explicitly invokes $submit-pr-mr to inspect 
 - 提交信息使用项目已有格式；没有格式时使用简短、祈使语气的 Conventional Commit 风格主题。
 - PR/MR 标题沿用提交主题；描述包含目的、主要改动、实际验证、未验证边界和风险。
 - GitHub 使用项目指定工具或已认证的 `gh`，GitLab 使用项目指定工具或已认证的 `glab`；其他平台遵循项目提供的命令或接口。
-- 没有可识别的验证入口时，始终运行 `git diff --check`，并按已识别的项目类型选择有界默认：`go.mod` 使用 `go test ./...`，`Cargo.toml` 使用 `cargo test --all-targets`，存在测试目录且 `pytest` 可用的 Python 项目使用 `python -m pytest`，存在 `package.json` 测试脚本的 JavaScript/TypeScript 项目使用其锁文件对应的包管理器运行该脚本。没有匹配的项目类型或自动化入口时，报告“未发现可运行的自动化套件”，不声称测试覆盖完整，也不临时猜测新的命令。
+- 没有可识别的验证入口时，仍执行第 1 步的差异检查，并按已识别的项目类型选择有界默认：`go.mod` 使用 `go test ./...`，`Cargo.toml` 使用 `cargo test --all-targets`，存在测试目录且 `pytest` 可用的 Python 项目使用 `python -m pytest`，存在 `package.json` 测试脚本的 JavaScript/TypeScript 项目使用其锁文件对应的包管理器运行该脚本。没有匹配的项目类型或自动化入口时，报告“未发现可运行的自动化套件”，不声称测试覆盖完整，也不临时猜测新的命令。
 
 ## 工作范围和安全边界
 
-- 固定 Git 根目录、当前 `HEAD`、当前分支、默认远程，以及调用开始时的 staged、unstaged、untracked 和相对默认基线的分支差异。把调用开始时能归属于本次目标的 code diff 作为范围。
+- 固定 Git 根目录、当前 `HEAD`、当前分支、默认远程，以及调用开始时的 staged、unstaged、untracked 和相对实际目标基线的分支差异。把调用开始时能归属于本次目标的 code diff 作为范围。
 - 先读取仓库规则和与验证、分支、提交、PR/MR 有关的说明。发现明显无关、无法归属或敏感路径时停止并报告，不替开发人员猜测提交范围。
 - 保留已有用户改动，不执行 reset、clean、覆盖式 checkout、rebase、force push 或删除分支。修复只能触及目标 diff 和解决已证实问题所需的直接依赖。
 - 不打印密钥、令牌、Cookie、私钥、DSN、完整远程凭据或真实账户标识。敏感内容出现在 diff、日志或命令输出中时，报告路径和解除条件即可。
@@ -36,14 +36,17 @@ description: Use only when the user explicitly invokes $submit-pr-mr to inspect 
 
 ## 1. 检查并验证项目
 
-1. 记录初始快照：仓库根目录、分支、`HEAD`、默认基线、远程名称和 URL 的非敏感摘要、完整 changed paths，以及目标 diff 的 staged/unstaged/untracked 组成。分别检查 staged、unstaged 和 untracked 内容，并运行 `git diff --check`。既没有未提交目标改动，也没有基线到当前 `HEAD` 的目标分支差异时停止并报告。
+1. 记录仓库根目录、分支、`HEAD`、实际 base/target 的提交 SHA（记为 `base`）、远程名称和 URL 的非敏感摘要、完整 changed paths 和各类差异。没有任何目标改动时停止并报告。逐项复核内容并按范围检查空白错误：
+   - 用 `git diff --check`、`git diff --cached --check` 和 `git diff --check "$base"...HEAD` 分别定位未暂存、已暂存和分支已提交差异中的问题。仅有分支提交时，分支检查必须通过。
+   - 有未提交改动时，用 `merge_base=$(git merge-base "$base" HEAD)` 确定共同祖先，再用 `git diff --check "$merge_base"` 检查已跟踪文件的最终净差异。仅当确认后续改动已修复分层检查发现的问题、修复属于本次提交范围且净差异检查通过时，才将该问题记为已解决。无法确定基线或共同祖先时报告阻塞。
+   - 未跟踪文件先审查内容，第 3 步暂存后纳入检查。
 2. 扫描项目当前的验证入口和交付规则。优先查看 `AGENTS.md`、`CONTRIBUTING`、PR/MR 模板、`Makefile`、`package.json`、`pyproject.toml`、`tox`/`nox`、`Cargo.toml`、`go.mod`、`.github/workflows`、`.gitlab-ci.yml` 以及项目已有的 verify/check 脚本。只读取与当前项目和目标 diff 相关的文件。
 3. 建立一次去重后的验证计划：
    - 有本地 `verify` 或 CI job 的，运行其声明的本地等价命令；
    - 有自动化测试套件的，运行项目规定的全量套件；
    - 聚合命令已经包含的 lint、类型检查或测试只运行一次；
    - 项目规范不完整时，使用本 Skill 的默认验证入口并在报告中标注假设；
-   - 只有托管 CI 能运行的检查，不把查看 workflow 文件当成已运行；如果该检查是项目要求的合并门禁且无法在当前环境验证，报告验证阻塞并停止交付；
+   - 用户或项目要求在创建前通过的检查必须先通过。仅当项目配置明确表明某项托管合并检查只能在创建 PR/MR 后触发，且用户授权和项目规则均允许先创建时，才可列为“创建后待核验”。其他必需检查无法核验时停止交付。不得据此跳过可运行的本地检查，读取 workflow 也不算执行；
    - 不自动 dispatch 远程 workflow，不访问生产，不伪造 CI 或外部审查结果。
 4. 按计划运行验证，记录实际命令、退出状态、关键失败位置和环境限制。验证失败先判断是代码问题还是缺失依赖、端口、凭据、服务、账户限制等环境问题；无法可靠区分时按复杂或阻塞问题停止。
 5. 验证期间保持 `HEAD`、目标路径和用户授权不变。若代码、基线或 diff 被其他操作改变，丢弃旧结论，重新采集快照。
@@ -56,7 +59,7 @@ description: Use only when the user explicitly invokes $submit-pr-mr to inspect 
 | --- | --- |
 | 简单问题 | 触发场景明确，根因可由代码或命令事实确认，修复范围小，且不改变未确认的产品、API、schema、权限、安全或数据语义。直接修复，记录路径和原因，然后从第 1 步重新执行完整检查。 |
 | 复杂或阻塞问题 | 解决方案不清晰、范围较大、需要产品/权限/schema/安全决策，重复失败没有收敛，验证被必需环境或授权阻塞，或无法证明改动属于当前 diff。立即停止，不创建分支、不提交、不推送、不创建 PR/MR；报告证据、影响、已完成验证和需要开发人员决定的唯一问题。 |
-| 没有问题 | 所有适用的本地检查通过，必要的合并门禁已有可核验结果，`git diff --check` 通过，目标 diff 已复核且没有待处理 finding。进入第 3 步。 |
+| 没有问题 | 第 1 步的净差异检查（仅有分支提交时为分支检查）、其他适用的本地检查及创建前必需检查均通过，目标 diff 已复核且没有待处理 finding。仅第 1 步明确列出的“创建后待核验”合并检查可保留待定状态，随 PR/MR 描述披露。进入第 3 步。 |
 
 简单修复后必须重新运行同一套去重验证；不能只运行受影响的单个测试就宣布干净。相同失败连续出现、修复扩大范围或新问题需要不同方案时，改判为复杂或阻塞并停止。
 
@@ -64,11 +67,11 @@ description: Use only when the user explicitly invokes $submit-pr-mr to inspect 
 
 只有第 2 步得到“没有问题”才能继续。
 
-1. 冻结最终 diff 和验证证据，重新检查 `HEAD`、基线、changed paths、敏感路径、暂存范围和 `git diff --check`。若快照变化，回到第 1 步。
+1. 冻结最终 diff 和验证证据，重新检查 `HEAD`、基线、changed paths、敏感路径和暂存范围。快照不变时复用对应范围的检查结果，发生意外变化则回到第 1 步。
 2. 优先遵循用户明确指定的 source 分支；未指定时，复用当前非默认且非受保护的分支。存在未提交目标改动时，在后续步骤中将这些改动提交到该分支，再复用该分支推送和创建 PR/MR，不因存在未提交改动而另建分支。若当前分支是默认或受保护分支，则单独处理：从当前 `HEAD` 创建新的 source 分支并保留未提交改动，再继续暂存和提交。新分支按项目规则命名；没有规则时使用 `guang/<短主题>`，并检查本地和远程分支冲突，必要时使用短后缀。若目标范围只有基线到当前 `HEAD` 的已提交差异，则走 branch-only 路径，不暂存文件，也不创建空提交。
-3. 只有存在未提交目标改动时，才暂存目标范围和本流程产生的直接修复。不能用 `git add -A` 把无法归属的文件带入提交。提交前再次查看 staged diff、文件列表和敏感路径。
+3. 只有存在未提交目标改动时，才暂存目标范围和本流程产生的直接修复。不能用 `git add -A` 把无法归属的文件带入提交。提交前复核 staged diff、文件列表和敏感路径，确认与冻结内容一致，含所有修复和原未跟踪的目标文件。用 `git diff --cached --check "$merge_base"` 核验最终暂存的净差异。内容不一致或检查未通过时不得提交，回到第 1 步。
 4. 只有存在未提交目标改动时，才按项目提交规范生成 commit message 并创建普通提交；没有规范时使用默认格式。branch-only 路径保留已有提交并跳过提交步骤。按项目 PR/MR 模板生成标题和正文；没有模板时使用默认结构，并在报告中标明假设。
-5. 用项目指定的远程工具推送 source 分支并设置 upstream。禁止 amend 他人提交、force push 或删除远程分支。推送认证失败时保留本地分支和提交，报告准确阻塞原因。
+5. 推送前核对基线和最终提交内容与冻结的快照一致。若有新提交，运行 `git diff --check "$base"...HEAD`。branch-only 且基线和 `HEAD` 未变时复用原结果。内容不一致或检查未通过时停止推送并回到第 1 步。通过后用项目指定的远程工具推送 source 分支并设置 upstream。禁止 amend 他人提交、force push 或删除远程分支。推送认证失败时保留本地分支和提交，报告准确阻塞原因。
 6. 根据项目要求和远程主机创建 PR/MR：
    - GitHub 使用项目指定工具或已认证的 `gh`；
    - GitLab 使用项目指定工具或已认证的 `glab`；
@@ -79,7 +82,7 @@ description: Use only when the user explicitly invokes $submit-pr-mr to inspect 
 
 ## 4. 审查新建的 PR/MR
 
-创建成功后立即进行只读审查，并报告结果。
+创建成功后立即进行只读审查。无论采用哪种审查方式，都要对照本次 PR/MR 和最新提交 SHA 逐项核验“创建后待核验”的检查。分别报告通过、待完成、失败或核验受阻，缺少匹配结果不得算作通过。
 
 1. 检查当前上下文中可用的审查 Skill。只有存在明确适用于该平台 PR/MR、且能覆盖本次审查目标的 Skill 时才调用它；传入新建 URL、完整 diff、验证证据和“只读审查、发现问题后报告”的边界。审查 Skill 的调用是可选能力调用，不是对其他 Skill 的运行时导入。
 2. 没有合适的审查 Skill 时，使用平台 CLI 或 API 做只读检查：读取 PR/MR 元数据和变更，查看现有 review、评论、required checks、CI 状态、合并冲突和审批状态。处理 review threads 的工具只有在确实存在待处理线程时才适用，不能代替初始审查。

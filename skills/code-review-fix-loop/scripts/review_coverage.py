@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 from functools import lru_cache
+from itertools import chain
 
 BUDGET = 48000
 MAX_ITEMS = 12
@@ -75,7 +76,9 @@ def invalidate(old, after, affected):
 
 
 def cut_at(entry, start, end):
-    return max((b for b in entry.get("boundaries", ()) if start < b <= end), default=end)
+    # The first hunk starts after the patch header, not after a complete hunk.
+    boundaries = entry.get("boundaries", ())
+    return max((b for i, b in enumerate(boundaries) if i and start < b <= end), default=end)
 
 
 def fresh(entry, attempts=0, reason="pending"):
@@ -338,7 +341,7 @@ def merge(state, report, entries):
         single = batch_full and not cross and len(items) == 1
         divisor = 4 if single and first["attempts"] else 2
         for gap, precise, cause in gaps:
-            if not precise or (not progress and "jobs" not in state):
+            if not precise or not progress:
                 gap["limit"] = max(1, assigned // divisor)
                 if batch_full or cause == "capacity":
                     gap["capacity"] = max(1, min(MAX_ITEMS, len(items)) // 2)
@@ -368,14 +371,22 @@ def merge(state, report, entries):
     state["drift"] = 0
     stalled = int(not progress and any(r["attempts"] for r in items.values()))
     if "jobs" in state:
+        # Upgraded manifests may still contain a mixed wave. Do not lose
+        # its barrier when the very last retry reports before ordinary work.
         state["assignments"] = [t for t in state["assignments"] if t != task]
-        wave = state.pop("wave_progress", {"covered": False, "stalled": 0})
+        wave = state.pop("wave_progress", {"covered": False, "stalled": 0, "fixed": False})
+        fixed = wave.get("fixed", True) or any(r["attempts"] for r in items.values())
         progress |= wave["covered"]
         stalled += wave["stalled"]
         if state["assignments"]:
-            state["wave_progress"] = dict(covered=progress, stalled=stalled)
+            state["wave_progress"] = dict(covered=progress, stalled=stalled, fixed=fixed)
             return
     state["stalled"] = 0 if progress else state["stalled"] + stalled
+
+
+def supplements_exhausted(state):
+    rows = chain(state["rows"], (state["cross"] or {}).values())
+    return any(r["status"] != "covered" and r["attempts"] >= MAX_ATTEMPTS for r in rows)
 
 
 def partition(state, entries):
@@ -443,7 +454,14 @@ def batch(state, pending, entries):
                 continue
         if size > remaining:
             # Only split the first item, so IDs of issued rows stay stable.
-            cut = cut_at(entries[row["path"], row["layer"]], row["start"], row["start"] + remaining)
+            entry = entries[row["path"], row["layer"]]
+            end = row["start"] + remaining
+            # A soft retry limit should not spend a review on the header alone.
+            if ("capacity" not in row and size <= byte_limit and entry.get("boundaries")
+                    and end <= entry["boundaries"][0] < row["end"]):
+                items[str(i)] = row
+                break
+            cut = cut_at(entry, row["start"], end)
             rows[i:i + 1] = [dict(row, end=cut), dict(row, start=cut)]
             # Only cuts originating from a full unit can teach a byte budget.
             rows[i + 1].pop("capacity_cut", None)
@@ -456,7 +474,7 @@ def batch(state, pending, entries):
     return items
 
 
-def assignments(state, entries, mode, items):
+def assignments(state, entries, mode, items=None):
     def task(mode, items):
         if mode != "cross":
             items = {interval_id(row): row for row in items.values()}
@@ -465,12 +483,18 @@ def assignments(state, entries, mode, items):
                                     requirements=state["requirement_digest"], items=items),
                                state["snapshot"]["project_root"])
 
-    tasks = [task(mode, items)]
+    tasks = [task(mode, items)] if items else list(state["assignments"])
     if mode == "batch":
-        assigned = set(tasks[0]["items"])
-        for _ in range(1, state["jobs"]):
+        retry = any(r["attempts"] for t in tasks for r in t["items"].values())
+        # Only first-pass tasks can refill a slot. Keep retries in fixed
+        # groups so capacity learning and no-progress decisions commute.
+        if retry and items is None:
+            return tasks
+        assigned = {key for t in tasks for key in t["items"]}
+        for _ in range(len(tasks), state["jobs"]):
             remaining = [i for i, row in enumerate(state["rows"])
-                         if row["status"] != "covered" and interval_id(row) not in assigned]
+                         if row["status"] != "covered" and bool(row["attempts"]) == retry
+                         and interval_id(row) not in assigned]
             if not remaining:
                 break
             items = batch(state, remaining, entries)
@@ -506,17 +530,16 @@ def plan(snapshot, requirement_digest, previous=None, report=None, impact=None, 
     terminal = state.get("stop")
     issued = state.get("next")
     pending = partition(state, entries)
-    outstanding = [state["rows"][i] for i in pending] + list((state["cross"] or {}).values())
     if terminal:
         state["stop"] = terminal
     elif state["drift"] >= 2 or state.get("total_drift", 0) >= 3:
         state["stop"] = "unstable_snapshot"
+    elif supplements_exhausted(state) and ("jobs" in state or state["stalled"] < 2):
+        # Exhaustion precedes wave-level stalls regardless of receipt order.
+        # Legacy serial manifests retain their original no-progress priority.
+        state["stop"] = "supplements_exhausted"
     elif state["stalled"] >= 2:
         state["stop"] = "no_progress"
-    elif not state.get("assignments") and any(
-        r["status"] != "covered" and r["attempts"] >= MAX_ATTEMPTS for r in outstanding
-    ):
-        state["stop"] = "supplements_exhausted"
     if state["stop"]:
         return state
     if chains:
@@ -530,6 +553,10 @@ def plan(snapshot, requirement_digest, previous=None, report=None, impact=None, 
             state["cross"].setdefault(chain, cross_check())
     if state.get("assignments"):
         if not state["paused"]:
+            wave = state.get("wave_progress")
+            if (not (wave and wave.get("fixed", True))
+                    and state["assignments"][0]["mode"] == "batch"):
+                state["assignments"] = assignments(state, entries, "batch")
             state["next"] = state["assignments"][0]
         return state
     if state.get("paused"):

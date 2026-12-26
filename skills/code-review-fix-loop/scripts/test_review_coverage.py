@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 
 from review_coverage import BUDGET, plan
+from review_task import assignment, draft, metrics, ready
 
 capture = runpy.run_path(str(Path(__file__).with_name("workspace-snapshot.py")))["compute_workspace_snapshot"]
 REQ = "a" * 64
@@ -47,6 +48,121 @@ class GitCoverage(unittest.TestCase):
 
     def snapshot(self):
         return capture(self.root, self.base, inventory=True)
+
+    def test_commit_during_last_path_check_rejects_stale_head(self):
+        from unittest.mock import patch
+        self.write("core", "staged")
+        self.git("add", "core")
+        head = capture.__globals__["current_head"]
+        reads = 0
+
+        def commit_after_read(root):
+            nonlocal reads
+            value = head(root)
+            reads += 1
+            if reads == 3:
+                self.git("commit", "-qm", "commit without changing index content")
+            return value
+
+        with patch.dict(capture.__globals__, current_head=commit_after_read):
+            self.assertRaisesRegex(ValueError, "contents changed", self.snapshot)
+
+    def test_pinned_index_preserves_trailing_newline_in_filename(self):
+        from unittest.mock import patch
+        index = self.root / ".git" / "custom-index\n"
+        with patch.dict("os.environ", GIT_INDEX_FILE=str(index)):
+            self.git("read-tree", "HEAD")
+            self.write("core", "staged")
+            self.git("add", "core")
+            snap = self.snapshot()
+            patch_bytes = self.git("diff", "--no-renames", "--binary", "--cached", "HEAD").encode()
+        self.assertEqual(snap["staged_paths"], ["core"])
+        self.assertEqual(snap["unstaged_paths"], [])
+        self.assertEqual(snap["inventory"][0]["digest"], hashlib.sha256(patch_bytes).hexdigest())
+
+    def test_gitlink_queries_use_changed_paths_in_both_digest_passes(self):
+        from unittest.mock import patch
+        metadata = []
+        run_git = capture.__globals__["run_git"]
+
+        def recorded(root, *args, **kwargs):
+            if "ls-tree" in args or "--stage" in args:
+                metadata.append(args)
+            return run_git(root, *args, **kwargs)
+
+        with patch.dict(capture.__globals__, run_git=recorded):
+            self.snapshot()
+            self.assertEqual(metadata, [])
+            self.write("core", "change")
+            head = self.snapshot()["head"]
+        self.assertEqual(metadata, [
+            ("--literal-pathspecs", "ls-files", "--stage", "-z", "--", "core"),
+            ("--literal-pathspecs", "ls-tree", "-r", "-z", self.base, "--", "core"),
+            ("--literal-pathspecs", "ls-tree", "-r", "-z", head, "--", "core"),
+        ] * 2)
+
+    def test_changed_literal_gitlink_is_rejected_in_index_head_and_baseline(self):
+        path = "module[1]"
+        (self.root / path).mkdir()
+        self.git("update-index", "--add", "--cacheinfo", "160000",
+                 self.git("rev-parse", "HEAD").strip(), path)
+        self.assertRaisesRegex(ValueError, "changed gitlinks", self.snapshot)
+        self.git("commit", "-qm", "add gitlink")
+        self.git("update-index", "--force-remove", path)
+        self.assertRaisesRegex(ValueError, "changed gitlinks", self.snapshot)
+        self.base = self.git("rev-parse", "HEAD^{tree}").strip()
+        self.git("commit", "-qm", "remove gitlink")
+        self.assertRaisesRegex(ValueError, "changed gitlinks", self.snapshot)
+
+    def test_only_argument_overflow_retries_unfiltered_metadata(self):
+        import errno
+        from unittest.mock import patch
+        metadata = capture.__globals__["list_path_metadata"]
+        output = subprocess.CompletedProcess([], 0, stdout=b"index")
+        with patch("subprocess.run", side_effect=[OSError(errno.E2BIG, "too long"), output]) as run:
+            self.assertEqual(metadata(self.root, ["core"], "ls-files", "-z"), b"index")
+            self.assertEqual(run.call_args.args[0][3:], ["ls-files", "-z"])
+        with patch("subprocess.run", side_effect=PermissionError()) as run:
+            self.assertRaises(ValueError, metadata, self.root, ["core"], "ls-files", "-z")
+            run.assert_called_once()
+
+    def test_screened_deletion_cannot_select_new_descendants(self):
+        (self.root / "core").unlink()
+        self.git("add", "-u")
+        (self.root / "core").mkdir()
+        self.write("core/child")
+        self.git("add", "core/child")
+        read = capture.__globals__["read_screened_diff"]
+        with self.assertRaisesRegex(ValueError, "screened diff paths changed"):
+            read(self.root, ("diff", "--no-renames", "--cached", "HEAD"), ["core"])
+
+    def test_new_paths_are_rejected_before_reading_patches(self):
+        from unittest.mock import patch
+        screened = self.snapshot()
+        self.write("core", "new unscreened content")
+        with patch.dict(capture.__globals__, compute_workspace_digest=None):
+            with self.assertRaisesRegex(ValueError, "paths changed"):
+                capture(self.root, self.base, inventory=True, screened=screened)
+
+    def test_unresolvable_tmpdir_falls_back(self):
+        from unittest.mock import patch
+        self.write("core", "change")
+        loop = self.root / "loop"
+        loop.symlink_to(loop)
+        with patch.dict("os.environ", TMPDIR=str(loop)):
+            read = capture.__globals__["read_screened_diff"]
+            self.assertIn(b"+change", read(self.root, ("diff", "--no-renames"), ["core"]))
+
+    def test_legacy_launch_with_missing_hunk_hints(self):
+        self.write("core", "change")
+        snap = self.snapshot()
+        del snap["inventory"][0]["boundaries"]
+        manifest = self.root.parent / (self.root.name + ".json")
+        self.addCleanup(manifest.unlink, missing_ok=True)
+        manifest.write_text(json.dumps(plan(snap, REQ)))
+        output = subprocess.check_output([sys.executable, str(Path(__file__).with_name("review_task.py")),
+                                          "preview", str(manifest), "legacy", "unused"], cwd=self.root)
+        self.assertIn(b"cumulative", output)
 
     def test_resume_after_denied_launch(self):
         for name in "abcd":
@@ -842,6 +958,261 @@ class ParallelCoverage(unittest.TestCase):
 
     def accept(self, state, task, **kwargs):
         return plan(state["snapshot"], REQ, state, self.receipt(task), **kwargs)
+
+    def test_grouping_fills_large_units_without_changing_coverage(self):
+        files = {f"a{i}": 160 for i in range(22)}
+        files.update(y=31000, z=32000)
+        snap = self.snapshot(files)
+        groups = {p: "0-core" if p in ("y", "z") else "1-resources" for p in files}
+        for jobs in (1, 4):
+            state = plan(snap, REQ, jobs=jobs, modules=groups)
+            seen = []
+            for expected in ("y", "z"):
+                task = assignment(state, state["next"]["id"])
+                items = list(task["items"].values())
+                self.assertEqual(items[0]["path"], expected)
+                self.assertEqual(len(items), 12)
+                seen.extend(r["path"] for r in items)
+                state = self.accept(state, task)
+            self.assertCountEqual(seen, files.keys())
+            self.assertEqual(state["next"]["mode"], "cross")
+            self.assertEqual(self.accept(state, state["next"])["coverage_status"], "covered")
+
+    def test_default_packing_preserves_small_batches_and_capacity_recovery(self):
+        tiny = {f"a{i}": 500 for i in range(24)}
+        mixed = {"a": 16000, **{f"b{i}": 100 for i in range(11)}, "z": 16000}
+        for files, jobs, capacity, calls in (
+            (mixed, 4, 12000, 7),
+            ({**tiny, "z": BUDGET}, 1, BUDGET // 2, 4),
+            ({**tiny, "y": 10000, "z": 30000}, 4, BUDGET, 2),
+        ):
+            with self.subTest(jobs=jobs, capacity=capacity):
+                snap = self.snapshot(files)
+                state = plan(snap, REQ, jobs=jobs)
+                count = 0
+                while state["next"] and state["next"]["mode"] == "batch":
+                    task = state["next"]
+                    count += 1
+                    self.assertLessEqual(count, calls)
+                    items = task["items"]
+                    if sum(r["end"] - r["start"] for r in items.values()) > capacity:
+                        gaps = {k: dict(status="uncovered", gap="capacity") for k in items}
+                        state = plan(snap, REQ, state, self.receipt(task, gaps))
+                    else:
+                        state = self.accept(state, task)
+                self.assertIsNone(state["stop"])
+                self.assertEqual(state["next"]["mode"], "cross")
+                self.assertEqual(self.accept(state, state["next"])["coverage_status"], "covered")
+
+    def test_ready_excludes_inflight_and_respects_pause(self):
+        snap = self.snapshot({p: 30000 for p in "abcdef"})
+        state = plan(snap, REQ, jobs=2)
+        slow, fast = state["assignments"]
+        state = self.accept(state, fast)
+        replacement = state["assignments"][1]
+        self.assertEqual(ready(state, [slow["id"]]), [replacement["id"]])
+        self.assertEqual(ready(state, [slow["id"], replacement["id"]]), [])
+        self.assertRaises(ValueError, ready, state, [fast["id"]])
+        paused = plan(snap, REQ, state, dispatch="pause")
+        self.assertEqual(ready(paused, [slow["id"]]), [])
+        self.assertEqual(ready(dict(state, stop="no_progress"), []), [])
+
+    def test_first_hunk_start_never_creates_header_only_task(self):
+        for size in (BUDGET, BUDGET + 1000):
+            snap = self.snapshot({"file": size})
+            snap["unstaged_paths"], snap["untracked_paths"] = ["file"], []
+            snap["inventory"][0].update(layer="unstaged", boundaries=[110])
+            state = plan(snap, REQ, jobs=1)
+            first, = state["next"]["items"].values()
+            self.assertEqual(first["end"], BUDGET)
+            state = plan(snap, REQ, state, self.receipt(state["next"], {}))
+            retry, = state["next"]["items"].values()
+            self.assertEqual((retry["start"], retry["end"]), (0, BUDGET // 2))
+
+    def test_short_patch_keeps_header_with_hunk_unless_capacity_limited(self):
+        snap = self.snapshot({"file": 100})
+        snap["unstaged_paths"], snap["untracked_paths"] = ["file"], []
+        snap["inventory"][0].update(layer="unstaged", boundaries=[70])
+        for gap, end in (("omitted", 100), ("uncertain", 100), ("capacity", 50)):
+            state = plan(snap, REQ, jobs=4)
+            key, = state["next"]["items"]
+            result = {key: dict(status="uncovered", gap=gap)}
+            state = plan(snap, REQ, state, self.receipt(state["next"], result))
+            retry, = state["next"]["items"].values()
+            self.assertEqual((retry["start"], retry["end"], retry["attempts"]), (0, end, 1))
+
+    def test_explicit_omissions_only_stay_together_after_progress(self):
+        for jobs in (1, 4):
+            for snap, count in ((self.snapshot({str(i): 100 for i in range(12)}), 12),
+                                (self.snapshot({}), 6)):
+                state = plan(snap, REQ, jobs=jobs)
+                task = state["next"]
+                missing = {key: dict(status="uncovered", gap="omitted") for key in task["items"]}
+                key = next(iter(missing))
+                mixed = {**missing, key: self.receipt(task)["results"][key]}
+                progress = plan(snap, REQ, state, self.receipt(task, mixed))
+                self.assertEqual(set(progress["next"]["items"]), set(missing) - {key})
+                sizes = []
+                while state["assignments"]:
+                    for task in state["assignments"]:
+                        sizes.append(len(task["items"]))
+                        results = {k: missing[k] for k in task["items"]}
+                        state = plan(snap, REQ, state, self.receipt(task, results))
+                # Two failed concurrent supplements already reach the stall limit.
+                final = count // 2 if jobs == 4 and snap["inventory"] else count // 4
+                self.assertEqual(sizes, [count, count // 2, final])
+                self.assertEqual(state["stop"], "no_progress")
+
+    def test_exhaustion_blocks_dispatch_but_accepts_inflight_receipts(self):
+        snap = self.snapshot({path: 30000 for path in "abc"})
+        wave = plan(snap, REQ, jobs=4)
+        for i in range(3):
+            for task in wave["assignments"]:
+                key, = task["items"]
+                result = dict(covered(), status="partial", ranges=[[i, i + 1]])
+                wave = plan(snap, REQ, wave, self.receipt(task, {key: result}))
+        first, second, third = wave["assignments"]
+        failed = self.receipt(first, {})
+        state = plan(snap, REQ, wave, failed)
+        self.assertEqual(state["stop"], "supplements_exhausted")
+        self.assertIsNone(state["next"])
+        self.assertRaises(ValueError, assignment, state, second["id"])
+        self.assertRaises(ValueError, plan, snap, REQ, state, dispatch="resume")
+        # Pre-fix manifests could retain an active next pointer after exhaustion.
+        saved = dict(state, stop=None, next=second)
+        self.assertRaises(ValueError, assignment, saved, second["id"])
+        self.assertEqual(plan(snap, REQ, saved, dispatch="resume")["stop"], state["stop"])
+        for success in (True, False):
+            reports = [failed, *(self.receipt(t, None if success else {}) for t in (second, third))]
+            for receipts in itertools.permutations(reports):
+                state = wave
+                for receipt in receipts:
+                    state = plan(snap, REQ, json.loads(json.dumps(state)), receipt)
+                self.assertEqual(state["stop"], "supplements_exhausted")
+                self.assertIsNone(state["next"])
+                self.assertEqual(state["assignments"], [])
+                self.assertEqual(state["stalled"], 0 if success else 3)
+                self.assertEqual(list(state["files"].values()).count("covered"), 2 if success else 0)
+
+    def test_rolling_refill_disjoint_and_paused(self):
+        snap = self.snapshot({f"m/{i}": 1000 for i in range(281)})
+        state = plan(snap, REQ, jobs=4)
+        seen = set()
+        slow = state["next"]
+        self.assertEqual(slow["mode"], "batch")
+        self.assertRaises(ValueError, assignment, state, "stale")
+        paused = plan(snap, REQ, state, dispatch="pause")
+        self.assertRaises(ValueError, assignment, paused, slow["id"])
+        fast = paused["assignments"][-1]
+        seen.update(fast["items"])
+        paused = self.accept(paused, fast)
+        self.assertEqual(len(paused["assignments"]), 3)
+        state = plan(snap, REQ, paused, dispatch="resume")
+        self.assertEqual(len(state["assignments"]), 4)
+        while state["next"]["mode"] == "batch":
+            self.assertEqual(state["next"], slow)
+            task = state["assignments"][-1]
+            self.assertTrue(seen.isdisjoint(task["items"]))
+            self.assertEqual(assignment(state, task["id"]), task)
+            seen.update(task["items"])
+            state = self.accept(state, task)
+        self.assertEqual(len(seen), 281)
+        self.assertEqual(assignment(state, state["next"]["id"])["mode"], "cross")
+        self.assertEqual(self.accept(state, state["next"])["coverage_status"], "covered")
+
+    def test_legacy_mixed_stalls_never_refill(self):
+        from review_coverage import identified_task
+        snap = self.snapshot({p: 30000 for p in "abcdef"})
+        for attempts, stop in ((1, "no_progress"), (3, "supplements_exhausted")):
+            state = plan(snap, REQ, jobs=3)
+            for i, prior in enumerate((attempts, 1)):
+                task = state["assignments"][i]
+                next(iter(task["items"].values()))["attempts"] = prior
+                state["assignments"][i] = identified_task(
+                    {k: v for k, v in task.items() if k != "id"}, snap["project_root"])
+            state["next"] = state["assignments"][0]
+            for tasks in itertools.permutations(state["assignments"]):
+                current = state
+                for i, task in enumerate(tasks):
+                    current = plan(snap, REQ, current, self.receipt(task, {}))
+                    self.assertEqual(len(current["assignments"]), 2 - i)
+                self.assertEqual(current["stop"], stop)
+
+    def test_draft_does_not_extract_other_ids_from_chains_or_coordinates(self):
+        task = {"items": dict.fromkeys(["callers/Foo", "data", "0"], {})}
+        raw = json.dumps(['callers/x"callers/Foo', 'callers/load-data']) + " [0,10)"
+        self.assertTrue(all(r.get("gap") for r in draft(task, "raw", raw)["results"].values()))
+        for prefix in ('literal "\n', 'snippet "first\nsecond"; '):
+            report = draft(task, "raw", prefix + json.dumps(list(task["items"])))
+            self.assertTrue(all("gap" not in r for r in report["results"].values()))
+
+    def test_chain_echo_compares_decoded_json_without_granting_coverage(self):
+        task = plan(self.snapshot({}), REQ, jobs=4, chains=["callers/保存", "callers/保存中"])["next"]
+        for echo in ('"callers/保存"', r'"callers/\u4fdd\u5b58"', r'"callers\/\u4FDD存"'):
+            results = draft(task, "raw", task["id"] + " " + echo)["results"]
+            self.assertEqual(results["callers/保存"], dict(status="uncovered", evidence="", related=None))
+            self.assertEqual(results["callers/保存中"]["gap"], "uncertain")
+        for other in ('"callers/保存中"', r'"callers/\uZZZZ存"', r'"outer \"callers/保存\""'):
+            row = draft(task, "raw", task["id"] + " " + other)["results"]["callers/保存"]
+            self.assertEqual(row["gap"], "uncertain")
+
+    def test_case_sensitive_chain_and_failed_preflight(self):
+        state = plan(self.snapshot({}), REQ, jobs=4, chains=["callers/Foo", "callers/foo", "callers/Foo.v2"])
+        task = state["next"]
+        for chain in ("callers/Foo", "callers/Foo.v2"):
+            raw = f'task_id={task["id"]}; "{chain}"'
+            results = draft(task, "raw", raw)["results"]
+            self.assertNotIn("gap", results[chain])
+            self.assertEqual(results["callers/foo"]["gap"], "uncertain")
+            if chain.endswith(".v2"):
+                self.assertEqual(results["callers/Foo"]["gap"], "uncertain")
+        with tempfile.TemporaryDirectory() as root:
+            f = Path(root) / "failed.metrics"
+            for kind in ("capability_check_failed", "startup_permission_denied", "authentication_failed"):
+                f.write_text(f"mode=batch\nstarted_at_epoch=2\nfinished_at_epoch=7\nduration_seconds=5\nfailure_kind={kind}\nsupplement=1\n")
+                totals = metrics(state, [f])
+                expected = 5 if kind == "authentication_failed" else 0
+                self.assertEqual((totals["wall_seconds"], totals["reviewer_seconds"], totals["supplements"]),
+                                 (5, expected, 0))
+
+    def test_resumed_mixed_group_stops_refill_on_exhaustion(self):
+        from review_coverage import identified_task
+        snap = self.snapshot({p: 30000 for p in "abcdef"})
+        state = plan(snap, REQ, jobs=2)
+        first, other = state["assignments"]
+        next(iter(first["items"].values()))["attempts"] = 3
+        first = identified_task({k: v for k, v in first.items() if k != "id"}, snap["project_root"])
+        state.update(next=first, assignments=[first, other])
+        state = plan(snap, REQ, state, self.receipt(first, {}))
+        self.assertEqual(state["assignments"], [other])
+        self.assertEqual(self.accept(state, other)["stop"], "supplements_exhausted")
+
+    def test_dynamic_refill_order_independent_with_gaps(self):
+        snap = self.snapshot({p: 30000 for p in "abcdef"})
+        results = []
+        for order in itertools.permutations("abcd"):
+            state = plan(snap, REQ, jobs=4)
+            for path in order[:2] + ("f", "e") + order[2:]:
+                task, = [t for t in state["assignments"]
+                         if next(iter(t["items"].values()))["path"] == path]
+                report = self.receipt(task, {} if path in "ae" else None)
+                state = plan(snap, REQ, state, report)
+            self.assertTrue(all(r["attempts"] == 1 for t in state["assignments"]
+                                for r in t["items"].values()))
+            results.append((state["rows"], state["assignments"], state["stalled"]))
+        self.assertTrue(all(r == results[0] for r in results))
+
+    def test_draft_never_attests_or_accepts_id_substrings(self):
+        state = plan(self.snapshot({"file": 1}), REQ, jobs=4)
+        task = state["next"]
+        key, = task["items"]
+        for echo in (task["id"] + "ff " + key, task["id"] + " " + key + "abc"):
+            row = draft(task, "source", echo)["results"][key]
+            self.assertEqual(row["gap"], "uncertain")
+        raw = task["id"] + " " + key + " covered"
+        report = draft(task, "source", raw)
+        self.assertEqual(report["results"][key]["ranges"], [[0, 1]])
+        self.assertEqual(plan(state["snapshot"], REQ, state, report)["coverage_status"], "uncovered")
 
     def test_cli_defaults_to_four_and_accepts_one(self):
         snap = self.snapshot({f"module{i}/file": 25000 for i in range(5)})

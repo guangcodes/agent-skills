@@ -1,3 +1,4 @@
+import errno
 import importlib.util
 import os
 import stat
@@ -103,25 +104,30 @@ class ScreenedDiffMatrixTests(unittest.TestCase):
         with patch.object(
             SUPERVISOR_STATE,
             "run_git",
-            return_value=b"screened diff",
+            side_effect=[b".git/index\n", b":config\0src/ordinary.py\0", b"screened diff"],
         ) as run_git:
             result = SUPERVISOR_STATE.read_screened_diff(
-                Path("/repo"),
-                ("diff", "--cached", "--no-renames", "--binary", "HEAD"),
+                SCRIPT_PATH.parent,
+                ("diff", "--cached", "--no-renames", "--binary", "abc123"),
                 paths,
             )
 
         self.assertEqual(result, b"screened diff")
-        run_git.assert_called_once_with(
-            Path("/repo"),
+        _, names, diff = run_git.call_args_list
+        self.assertIn("--name-only", names.args)
+        self.assertEqual(names.kwargs["index"], diff.kwargs["index"])
+        self.assertFalse(diff.kwargs["index"].exists())
+        run_git.assert_called_with(
+            SCRIPT_PATH.parent,
             "diff",
             "--cached",
             "--no-renames",
             "--binary",
-            "HEAD",
+            "abc123",
             "--",
             ":(literal)src/ordinary.py",
             ":(literal):config",
+            index=names.kwargs["index"],
         )
 
     def test_empty_screened_path_set_never_reads_a_live_diff(self) -> None:
@@ -136,7 +142,120 @@ class ScreenedDiffMatrixTests(unittest.TestCase):
         run_git.assert_not_called()
 
 
+class GitPathSnapshotTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.git("init", "-q")
+        self.git("config", "user.name", "Test")
+        self.git("config", "user.email", "test@example.org")
+        self.core = self.root / "core"
+        self.core.write_text("base\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "base")
+
+    def git(self, *args):
+        return SUPERVISOR_STATE.run_git(self.root, *args).decode().strip()
+
+    def test_commit_during_final_path_collection_invalidates_snapshot(self):
+        self.core.write_text("staged\n")
+        self.git("add", "core")
+        paths = SUPERVISOR_STATE.collect_workspace_paths(self.root)
+        current_head = SUPERVISOR_STATE.current_head
+
+        def read_head(root):
+            head = current_head(root)
+            if reads.call_count == 2:  # Final collection, after both digests.
+                self.git("commit", "-qm", "commit staged contents")
+            return head
+
+        with patch.object(SUPERVISOR_STATE, "current_head", side_effect=read_head) as reads:
+            with self.assertRaisesRegex(ValueError, "workspace contents changed"):
+                SUPERVISOR_STATE.compute_workspace_hash(self.root, paths)
+
+    def test_alternate_index_keeps_trailing_newline(self):
+        with patch.dict(os.environ, GIT_INDEX_FILE=str(self.root / ".git" / "alternate\n")):
+            self.git("read-tree", "HEAD")
+            self.core.write_text("staged\n")
+            self.git("add", "core")
+            args = ("diff", "--cached", "--no-renames", self.git("rev-parse", "HEAD"))
+            patch_bytes = SUPERVISOR_STATE.read_screened_diff(self.root, args, ["core"])
+            self.assertEqual(patch_bytes, SUPERVISOR_STATE.run_git(self.root, *args, "--", "core"))
+
+    def test_committed_patch_is_pinned_until_snapshot_rejects_head_drift(self):
+        baseline = self.git("rev-parse", "HEAD^{tree}")
+        self.core.write_text("screened\n")
+        self.git("commit", "-qam", "screened")
+        paths = SUPERVISOR_STATE.collect_workspace_paths(self.root, baseline)
+        original = SUPERVISOR_STATE.compute_workspace_digest(self.root, paths)
+        self.core.unlink()
+        self.core.mkdir()
+        (self.core / "child").write_text("unscreened\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "drift")
+        self.assertEqual(SUPERVISOR_STATE.compute_workspace_digest(self.root, paths), original)
+        with self.assertRaisesRegex(ValueError, "workspace paths changed"):
+            SUPERVISOR_STATE.compute_workspace_hash(self.root, paths)
+
+    def test_screened_deletion_cannot_read_new_descendant_patch(self):
+        self.core.unlink()
+        self.git("add", "-u")
+        paths = SUPERVISOR_STATE.collect_workspace_paths(self.root)
+        self.assertEqual(paths["staged_paths"], ["core"])
+        self.core.mkdir()
+        (self.core / "child").write_text("unscreened\n")
+        self.git("add", ".")
+        with patch.object(SUPERVISOR_STATE, "run_git", wraps=SUPERVISOR_STATE.run_git) as git:
+            with self.assertRaisesRegex(ValueError, "screened diff paths changed"):
+                SUPERVISOR_STATE.compute_workspace_digest(self.root, paths)
+        for call in git.call_args_list:
+            if "diff" in call.args:
+                self.assertIn("--name-only", call.args)
+
+    def test_gitlinks_are_limited_to_literal_paths_in_all_three_sources(self):
+        oid = self.git("rev-parse", "HEAD")
+        changed = [":old[*]", "mid?", "new*"]
+        for name in (changed[0], "new-untouched"):
+            self.git("update-index", "--add", "--cacheinfo", f"160000,{oid},{name}")
+        baseline = self.git("write-tree")
+        self.git("update-index", "--force-remove", "--", changed[0])
+        self.git("update-index", "--add", "--cacheinfo", f"160000,{oid},{changed[1]}")
+        self.git("commit", "-qm", "middle")
+        head = self.git("rev-parse", "HEAD")
+        self.git("update-index", "--force-remove", "--", changed[1])
+        self.git("update-index", "--add", "--cacheinfo", f"160000,{oid},{changed[2]}")
+        self.assertEqual(
+            SUPERVISOR_STATE.tracked_gitlink_paths(self.root, baseline, head, changed),
+            changed,
+        )
+        large = changed + [f"file{i}" for i in range(126)]
+        links = SUPERVISOR_STATE.tracked_gitlink_paths(self.root, baseline, head, large)
+        self.assertIn("new-untouched", links)
+        with self.assertRaisesRegex(ValueError, "changed gitlinks") as blocked:
+            SUPERVISOR_STATE.reject_changed_gitlinks(large, links)
+        self.assertIn(", ".join(changed), str(blocked.exception))
+        self.assertNotIn("new-untouched", str(blocked.exception))
+
+
 class GitlinkSnapshotMatrixTests(unittest.TestCase):
+    def test_empty_changes_skip_gitlink_inventory(self):
+        with patch.object(SUPERVISOR_STATE, "run_git") as git:
+            self.assertEqual(SUPERVISOR_STATE.tracked_gitlink_paths(Path("/repo"), "a", "b", []), [])
+        git.assert_not_called()
+
+    def test_metadata_falls_back_only_for_oversized_arguments(self):
+        error = ValueError("Git command failed")
+        error.__cause__ = OSError(errno.E2BIG, "too many arguments")
+        root = Path("/repo")
+        with patch.object(SUPERVISOR_STATE, "run_git", side_effect=[error, b"all"]) as git:
+            self.assertEqual(SUPERVISOR_STATE.list_path_metadata(root, ["*"], "ls-files", "-z"), b"all")
+        git.assert_called_with(root, "ls-files", "-z")
+        with patch.object(SUPERVISOR_STATE, "run_git", side_effect=ValueError("other")) as git:
+            with self.assertRaisesRegex(ValueError, "other"):
+                SUPERVISOR_STATE.list_path_metadata(root, ["*"], "ls-files", "-z")
+        self.assertEqual(git.call_count, 1)
+
     def test_changed_gitlinks_are_rejected(self) -> None:
         with self.assertRaisesRegex(ValueError, "changed gitlinks"):
             SUPERVISOR_STATE.reject_changed_gitlinks(

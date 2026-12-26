@@ -62,7 +62,7 @@ python3 <skill-dir>/scripts/screen-review-surface.py \
   --baseline <latest-review-baseline-tree>
 ```
 
-`--baseline` 必须逐字取自最近一次有效 `code-review-fix-loop` 累计 review 检查点的 `review_baseline`，不能默认成当前 HEAD。筛查器只读取 Git 路径元数据、diff 字节和文件类型，不读取 untracked 文件内容；输出 `snapshot_contract=git-cumulative-diff-sha256-v1`、解析后的 baseline tree、当前 HEAD、committed/staged/unstaged/untracked 路径、完整 changed paths 和 `diff_hash`，并显式覆盖本地 submodule ignore 配置。任一 changed path 命中 `.env*`、认证配置、credential/token/cookie/private-key 语义、私钥扩展名或这些私钥名称的备份变体，untracked 不是普通文件，或尚存在于工作树中的 changed tracked path 不是普通文件（例如 symlink）时，立即返回 `blocked`，在报告中写明敏感路径和解除条件；不得继续读取 diff、凭据内容或用人工判断绕过。筛查后 baseline、HEAD、changed paths 或 hash 变化时必须重新筛查。
+`--baseline` 必须逐字取自最近一次有效 `code-review-fix-loop` 累计 review 检查点的 `review_baseline`，不能默认成当前 HEAD。筛查器固定已解析的 HEAD，在仓库外使用临时索引副本，逐项核对 staged、unstaged 路径后再读取对应补丁。它不读取 untracked 文件内容。成功时输出 `snapshot_contract=git-cumulative-diff-sha256-v1`、解析后的 baseline tree、当前 HEAD、committed/staged/unstaged/untracked 路径、完整 changed paths 和 `diff_hash`，并显式覆盖本地 submodule ignore 配置。索引无法安全固定、发现变更的 gitlink、任一 changed path 命中 `.env*`、认证配置、credential/token/cookie/private-key 语义、私钥扩展名或这些私钥名称的备份变体，untracked 不是普通文件，或尚存在于工作树中的 changed tracked path 不是普通文件（例如 symlink）时，立即返回 `blocked`，在报告中写明原因和解除条件；不得继续读取 diff、凭据内容或用人工判断绕过。筛查后 baseline、HEAD、changed paths 或 hash 变化时必须重新筛查。
 
 确认累计 review 检查点覆盖当前完整 diff，且其 baseline、diff hash 与 changed paths 仍和工作区一致。调用方提供了统一快照助手时复用它，不自行创造另一套 hash。
 
@@ -88,39 +88,13 @@ python3 <skill-dir>/scripts/screen-review-surface.py \
 
 ### 4. 选择唯一结果
 
-- `continue`：方向正确；剩余问题可在现有设计内直接修复；没有需要先移除的明显发散或待决语义。
-- `redirect`：存在明确的需求偏离、可修复缺口、冗余或设计发散，而且技术纠偏方向唯一、可逆、未超出用户授权。给出下一轮应保留、删除、替换和验证的具体指令。
-- `ask_developer`：正确性取决于开发人员选择或补充事实。立即停止后续写入、review 和测试，只问一个能解除阻塞的聚焦问题。
-- `blocked`：检查点过期、权限不足、外部状态不可用或其他非决策条件使判断不可靠。停止并给出解除条件。
+按 [结果组合](references/result-contract.md#结果组合) 依次判断：
 
-产品语义、验收口径、公共 API/Schema、数据生命周期、认证、安全、计费、写入授权、不可获得事实，或多个同样合理但用户可见结果不同的方案，需要 `ask_developer`。普通的局部实现方式、命名、可逆重构和已有契约能唯一决定的工程问题使用 `redirect`，不要把常规工程判断上抛。
+- `blocked` 用于检查点过期、权限不足、外部状态不可用等导致判断不可靠的情况。停止并说明解除条件。若缺少有效快照或检查点，直接报告阻塞原因，禁止编造结构化交接所需的摘要。
+- `ask_developer` 用于必须由开发人员裁决的语义、验收口径、写入授权或缺失事实，包括公共 API/Schema、数据生命周期、认证、安全、计费等存在多种合理结果的情况。立即停止写入、review 和测试，说明现有证据为何不足，只问一个能解除阻塞的问题，收到回答前不再继续。
+- `redirect` 用于需求偏离、设计发散或冗余，且纠偏方案明确、可逆、在授权内。给出下一轮应保留、删除、替换和验证的具体指令，可直接供 `code-review-fix-loop` 使用。
+- `continue` 用于方向正确、方案最小充分的情况。即使尚有局部实现缺口，只要能沿现有设计直接修复，也可继续。命名等已有契约能决定的工程问题无需上抛。
 
 ## 输出契约
 
-返回一份人类可读结论，并在调用方需要结构化交接时同时返回：
-
-```json
-{
-  "source": "review-fix-alignment-supervisor",
-  "outcome": "continue",
-  "snapshot_contract": "git-cumulative-diff-sha256-v1",
-  "review_baseline": "<tree-sha>",
-  "assessed_head": "<commit-sha>",
-  "assessed_diff_hash": "<lowercase-sha256>",
-  "changed_paths": ["src/example.ts"],
-  "requirement_digest": "<lowercase-sha256>",
-  "review_checkpoint_digest": "<lowercase-sha256>",
-  "requirement_alignment": "aligned",
-  "implementation_completeness": "fixable_gap",
-  "design_convergence": "convergent",
-  "minimality": "minimum_sufficient",
-  "alignment_findings": [],
-  "correction_directive": null,
-  "developer_question": null,
-  "blocker": null
-}
-```
-
-字段枚举和组合规则见 [references/result-contract.md](references/result-contract.md)。快照字段必须逐字复制本次安全筛查结果；`requirement_digest` 必须逐字复制最近一次有效 `code-review-fix-loop` 检查点或上层 Supervisor 提供的当前需求摘要。`review_checkpoint_digest` 必须是该最近检查点完整 object 的规范 SHA-256 摘要，使用 UTF-8、`ensure_ascii=true`、键排序和紧凑分隔符；它把纠偏结论绑定到确切 finding 台账，不能只凭复现的 diff hash 复用旧结论。证据必须绑定本次完整 diff，指出关联需求、finding 和具体路径，不得用泛化措辞替代可核验依据。
-
-`redirect` 的 `correction_directive` 必须足够具体，能直接成为下一次 `code-review-fix-loop` 的附加输入，但它不能扩大用户需求或写入授权。`ask_developer` 只提出一个决策问题，并说明为什么当前证据无法自行裁决；在收到回答前不得继续 Agent 工作。
+返回人类可读的结论，用具体需求、finding 和路径说明判断依据。调用方需要结构化交接时，按 [完整 JSON 契约](references/result-contract.md) 同时返回一个对象，绑定本次安全筛查结果、当前 `requirement_digest` 和最近完整检查点的 `review_checkpoint_digest`。即使 diff hash 相同，finding 台账或其他检查点证据变化后也必须重新评估。

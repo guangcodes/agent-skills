@@ -562,6 +562,20 @@ export function watchStartup({ lockDir, metadata }, signal) {
   };
 }
 
+export function acquireRunScanLock(run) {
+  const raw = JSON.parse(fs.readFileSync(path.join(run, "state.json"), "utf8"));
+  const identity = raw.projectIdentity || projectIdentity(raw.root);
+  // Rejection is outside the cleanup catch: this invocation has not claimed
+  // the active scan and must never tear down its resources, even on abort.
+  return acquireScanLock({
+    projectIdentity: identity,
+    projectKey: raw.projectKey || projectKey(identity),
+    runId: raw.id,
+    runDir: run,
+    docker: raw.docker,
+  }, { lockRoot: lockRootFor(raw), currentDocker: raw.docker });
+}
+
 // Claim before asynchronous work so a rejected caller never owns the active
 // scan's failure cleanup. A generation-specific path can be released without
 // contending with a start that is inspecting resources under .mutation.

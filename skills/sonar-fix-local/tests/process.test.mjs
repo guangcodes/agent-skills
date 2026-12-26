@@ -24,3 +24,19 @@ test("子进程输出完整保留且启动失败不会挂起", async () => {
   assert.equal(result.stderr, "error-log");
   await assert.rejects(runChild("/nonexistent-sonar-test-command", []), /ENOENT/);
 });
+
+test("扫描日志写入失败会终止命令并返回原错误", { timeout: 5000 }, async () => {
+  await assert.rejects(runChild(process.execPath, ["-e", "console.error('log');setInterval(()=>{},1000)"], {
+    onOutput() { throw Error("write failed"); }, graceMs: 100, timeoutMs: 3000,
+  }), /write failed/);
+});
+
+test("扫描日志按通道组装分片，保留没有换行的末行", async () => {
+  const lines = [];
+  await runChild(process.execPath, ["-e", [
+    "process.stderr.write('ER')",
+    "setTimeout(() => console.log('INFO EXECUTION SUCCESS'), 20)",
+    "setTimeout(() => process.stderr.write('ROR bridge'), 40)",
+  ].join(";")], { onOutput: line => lines.push(line) });
+  assert.deepEqual(lines.sort(), ["ERROR bridge\n", "INFO EXECUTION SUCCESS\n"]);
+});

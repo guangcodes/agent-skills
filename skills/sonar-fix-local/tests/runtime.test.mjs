@@ -148,7 +148,6 @@ if (args[0] === 'context') {
 } else if (args[0] === 'exec' && mode === 'scan-memory-oom') {
   if (args[1] !== scannerId) process.exit(1);
   console.log('4294897664 1');
-  fs.writeFileSync(path.join(run, 'memory-read'), 'ready');
 } else if (args[0] === 'events') {
   if (mode === 'scan-memory-oom') console.log('start\\noom\\ndie');
   if (mode === 'scan-memory-ordinary') console.log('start\\ndie');
@@ -187,8 +186,10 @@ if (args[0] === 'context') {
   fs.writeFileSync(scannerArgsFile, JSON.stringify(raw));
   if (mode === 'scan-memory-oom') {
     const deadline = Date.now() + 7000;
+    // 等父进程原子写入首个样本，避免退出时取消仍在读取 exec 输出的采样任务。
+    const report = path.join(run, 'scanner-memory.json');
     const timer = setInterval(() => {
-      if (fs.existsSync(path.join(run, 'memory-read')) || Date.now() >= deadline) {
+      if (JSON.parse(fs.readFileSync(report, 'utf8')).samples > 0 || Date.now() >= deadline) {
         clearInterval(timer);
         process.exit(3);
       }
@@ -208,13 +209,32 @@ if (args[0] === 'context') {
     }, 10);
     return;
   }
-  if (mode === 'scan-success') { fs.writeFileSync(path.join(run, 'work/report-task.txt'), 'ceTaskId=task-current\\n'); process.exit(0); }
+  if (['scan-success', 'partial', 'rewrite', 'rename', 'replace'].includes(mode)) {
+    const log = path.join(run, 'scanner.log');
+    if (mode === 'rename') {
+      fs.renameSync(log, log + '.old');
+      fs.writeFileSync(log, 'INFO EXECUTION SUCCESS');
+    }
+    if (mode !== 'scan-success') console.error('ERROR Error during analysis of file /usr/src/business.ts');
+    console.log('INFO EXECUTION SUCCESS');
+    if (mode === 'rewrite') {
+      const deadline = Date.now() + 3000;
+      const timer = setInterval(() => {
+        if (Date.now() >= deadline) process.exit(8);
+        if (!fs.readFileSync(log, 'utf8').includes('ERROR')) return;
+        clearInterval(timer);
+        fs.writeFileSync(log, 'INFO EXECUTION SUCCESS');
+      }, 10);
+    }
+    fs.writeFileSync(path.join(run, 'work/report-task.txt'), 'ceTaskId=task-current\\n');
+    return;
+  }
   process.exit(7);
 }
 `,
     { mode: 0o700 },
   );
-  function execute(command, mode, envOverrides = {}) {
+  function execute(command, mode, envOverrides = {}, script = runtime) {
     const env = {
       ...process.env,
       PATH: `${bin}${path.delimiter}${process.env.PATH}`,
@@ -224,7 +244,7 @@ if (args[0] === 'context') {
     delete env.DOCKER_HOST;
     delete env.DOCKER_CONTEXT;
     Object.assign(env, envOverrides);
-    return spawnSync(process.execPath, [runtime, command, run], {
+    return spawnSync(process.execPath, [script, command, run], {
       env,
       encoding: "utf8",
     });
@@ -709,6 +729,10 @@ test("并发 scan 被拒绝时不清理正在运行的扫描", { timeout: 15000 
   const { child, done } = interruptibleCli(t, f, "scan", "scan-interrupt");
   await waitForReady(path.join(f.run, "interrupt-ready"));
   const callsBefore = fs.readFileSync(path.join(f.run, "docker-calls.jsonl"), "utf8");
+  const local = fileURLToPath(new URL("../scripts/local.mjs", import.meta.url));
+  const collection = f.execute("collect", "owned", {}, local);
+  assert.equal(collection.status, 1);
+  assert.match(collection.stderr, /拒绝并发扫描/);
   const rejected = f.execute("scan", "owned");
   assert.equal(rejected.status, 1, rejected.stderr);
   assert.match(rejected.stderr, /拒绝并发扫描/);
@@ -1047,6 +1071,7 @@ const successfulAnalysisResponses = {
   "/api/ce/component": { current: { status: "SUCCESS", analysisId: "analysis-current" }, queue: [] },
   "/api/issues/search": { paging: { total: 0 }, issues: [] },
   "/api/hotspots/search": { paging: { total: 0 }, hotspots: [] },
+  "/api/components/tree": { paging: { total: 1 }, components: [{ path: "business.ts", language: "ts" }] },
   "/api/measures/component": { component: { measures: [] } },
   "/api/qualitygates/project_status": { projectStatus: { status: "OK", conditions: [] } },
 };
@@ -1059,6 +1084,8 @@ test("Scanner 内存报告无法写入时仍完成分析并保留其成功结果
   fs.writeFileSync(fakeApi, `
     const responses = ${JSON.stringify(successfulAnalysisResponses)};
     globalThis.fetch = async (url) => {
+      if (process.env.FAKE_MODE === "replace" && url.pathname === "/api/ce/task")
+        require("node:fs").writeFileSync(${JSON.stringify(path.join(f.run, "scanner.log"))}, "INFO EXECUTION SUCCESS");
       const data = responses[url.pathname];
       return Response.json(data ?? {}, { status: data ? 200 : 404 });
     };
@@ -1067,6 +1094,21 @@ test("Scanner 内存报告无法写入时仍完成分析并保留其成功结果
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stderr, /scanner-memory\.json/);
   assert.equal(JSON.parse(fs.readFileSync(path.join(f.run, "result.json"))).analysisId, "analysis-current");
+  const partial = f.execute("scan", "partial", { NODE_OPTIONS: `--require "${fakeApi}"` });
+  assert.equal(partial.status, 2, partial.stderr);
+  assert.equal(JSON.parse(partial.stdout).scanComplete, false);
+  const report = JSON.parse(fs.readFileSync(path.join(f.run, "result.json")));
+  assert.equal(report.scanAudit.failed[0].file, "business.ts");
+  assert.equal(report.rawGate.status, "OK");
+  const local = fileURLToPath(new URL("../scripts/local.mjs", import.meta.url));
+  const unlocked = f.execute("collect", "owned", {}, local);
+  assert.equal(unlocked.status, 1);
+  assert.match(unlocked.stderr, /缺少当前 run 的项目锁/);
+  for (const mode of ["replace", "rename", "rewrite"]) {
+    const stale = f.execute("scan", mode, { NODE_OPTIONS: `--require "${fakeApi}"` });
+    assert.equal(stale.status, 1);
+    assert.match(stale.stderr, /日志与本次分析不匹配/);
+  }
 });
 
 test("Scanner 成功后轮询并保存当前结果，stop 才释放资源和锁", { timeout: 15000 }, async (t) => {

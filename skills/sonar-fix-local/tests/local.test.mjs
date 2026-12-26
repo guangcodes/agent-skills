@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { createHash } from "node:crypto";
 import os from "node:os";
 import http from "node:http";
 import path from "node:path";
@@ -35,6 +36,34 @@ function fixture(t) {
   save(path.join(run, "source-manifest.json"), fingerprint(root));
   return { base, root, run };
 }
+test("Git 目录读取不完整时拒绝生成源码指纹", { skip: process.getuid?.() === 0 }, t => {
+  const { root } = fixture(t);
+  const dir = path.join(root, "locked");
+  fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(dir, "hidden.ts"), "export {}");
+  fs.chmodSync(dir, 0);
+  try { assert.throws(() => fingerprint(root), /locked/); }
+  finally { fs.chmodSync(dir, 0o700); }
+});
+
+test("Git 跟踪输出和目录替换不会阻断快照", t => {
+  const { root } = fixture(t);
+  const dir = path.join(root, "old");
+  fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(dir, "child.ts"), "export {}");
+  execFileSync("git", ["add", "old"], { cwd: root });
+  fs.rmSync(dir, { recursive: true });
+  fs.writeFileSync(dir, "replacement");
+  const before = process.env.GIT_TRACE;
+  execFileSync("git", ["config", "core.fsyncObjectFiles", "false"], { cwd: root });
+  process.env.GIT_TRACE = path.join(root, "missing/trace");
+  try { assert.deepEqual(fingerprint(root).files.map(([n]) => n), ["business.ts", "old"]); }
+  finally {
+    if (before === undefined) delete process.env.GIT_TRACE;
+    else process.env.GIT_TRACE = before;
+  }
+});
+
 test("DOCKER_HOST 远端覆盖项在接触 Docker 前被拒绝", async (t) => {
   const before = process.env.DOCKER_HOST;
   t.after(() => {
@@ -131,13 +160,17 @@ test("本机分页读取所有记录，并拒绝提前结束或变化的总数",
   const result = await pages(
     async (_, p) => ({
       paging: { total: 2 },
-      issues: [{ rule: "ts:S" + p.p }],
+      issues: [{ key: "issue-" + p.p, rule: "ts:S1" }],
     }),
     "/api/issues/search",
     {},
     "issues",
   );
   assert.equal(result.length, 2);
+  const components = await pages(async (_, params) => ({
+    paging: { total: 10001 }, components: Array(params.p === "101" ? 1 : 100).fill({}),
+  }), "/api/components/tree", {}, "components");
+  assert.equal(components.length, 10001);
   await assert.rejects(
     pages(
       async () => ({ paging: { total: 2 }, issues: [] }),
@@ -150,13 +183,24 @@ test("本机分页读取所有记录，并拒绝提前结束或变化的总数",
   let i = 0;
   await assert.rejects(
     pages(
-      async () => ({ paging: { total: ++i + 1 }, issues: [{}] }),
+      async () => ({ paging: { total: ++i + 1 }, issues: [{ key: "issue-" + i }] }),
       "/api/issues/search",
       {},
       "issues",
     ),
     /正在变化/,
   );
+});
+test("本机分页总数稳定时仍拒绝缺失或重复的 Issue 或 Hotspot key", async () => {
+  for (const field of ["issues", "hotspots"]) {
+    for (const key of [undefined, " "])
+      await assert.rejects(pages(async () => ({
+        paging: { total: 1 }, [field]: [{ key }],
+      }), "/api/" + field + "/search", {}, field), /分页.*缺少/);
+    await assert.rejects(pages(async () => ({
+      paging: { total: 2 }, [field]: [{ key: "same" }],
+    }), "/api/" + field + "/search", {}, field), /分页.*重复/);
+  }
 });
 test("新建本机 Gate 的默认条件不会重复添加，阈值不同的条件会替换", async () => {
   let current = [
@@ -334,9 +378,19 @@ test("完整本机结果保留非空热点 ruleKey；空门禁不能报告新代
     origin: "http://127.0.0.1:19090",
     token: "local-only",
   });
-  save(path.join(run, "analysis-success.json"), { analysisId: "analysis-1" });
-  const result = await collectLocal(run, {
+  const log = "INFO ANALYSIS SUCCESSFUL";
+  save(path.join(run, "analysis-success.json"), {
+    analysisId: "analysis-1", scannerLogHash: createHash("sha256").update(log).digest("hex"),
+  });
+  fs.writeFileSync(path.join(run, "source/sonar-project.properties"), "");
+  fs.writeFileSync(path.join(run, "scanner.log"), log);
+  save(path.join(run, "config/settings.json"), { settings: [] });
+  const collect = () => collectLocal(run, {
     fetcher: async (u) => {
+      if (u.pathname === "/api/components/tree") {
+        assert.equal(u.searchParams.get("strategy"), "leaves");
+        return Response.json({ paging: { total: 1 }, components: [{ path: "business.ts", language: "ts" }] });
+      }
       if (u.pathname === "/api/hotspots/search") {
         assert.equal(u.searchParams.get("project"), "local-test");
         assert.equal(u.searchParams.has("projectKey"), false);
@@ -352,6 +406,7 @@ test("完整本机结果保留非空热点 ruleKey；空门禁不能报告新代
                 paging: { total: 1 },
                 issues: [
                   {
+                    key: "issue-1",
                     rule: "docker:S7020",
                     component: "local:Dockerfile",
                     line: 35,
@@ -376,6 +431,10 @@ test("完整本机结果保留非空热点 ruleKey；空门禁不能报告新代
       return { ok: true, text: async () => JSON.stringify(data) };
     },
   });
+  const result = await collect();
+  assert.equal(result.scanAudit.complete, true);
+  fs.writeFileSync(path.join(run, "scanner.log"), "another attempt");
+  await assert.rejects(collect(), /日志与本次分析不匹配/);
   assert.equal(result.hotspots[0].ruleKey, "typescript:S4790");
   assert.equal(result.newCodeGateEvaluated, false);
   assert.equal(result.testExecutionReportsImported, false);

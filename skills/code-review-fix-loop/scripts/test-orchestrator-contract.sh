@@ -170,6 +170,10 @@ assert_contains '没有可核实 findings、或首批根因或影响范围不清
 assert_contains '触发条件、当前代码根因、累计差异归属和影响边界' "$skill_dir/SKILL.md" 'repair-first requires verified scope and cause'
 assert_contains '已有 findings 本身不计入覆盖' "$skill_dir/SKILL.md" 'existing findings do not replace independent coverage'
 assert_contains '先修入口的首批、第五批' "$skill_dir/SKILL.md" 'repair-first immediately gets full cumulative review'
+assert_contains '彼此独立、组合影响可核实且无需中间裁定' "$skill_dir/SKILL.md" 'combine only independently verified repairs'
+assert_contains '后项依赖前项复审或合并影响不清时拆批' "$skill_dir/SKILL.md" 'retain intermediate review for dependent repairs'
+assert_contains '边界及失败路径' "$skill_dir/SKILL.md" 'trace failure paths before the first repair'
+assert_contains '任一完成即回收' "$skill_dir/references/coverage.md" 'collect independent results as they complete'
 assert_contains '逐次通过宿主审批' "$skill_dir/references/coverage.md" 'parallel launch requires individual approval'
 assert_contains '复用不增加审查次数' "$skill_dir/SKILL.md" 'reuse is not a fresh review'
 assert_before '无需启动就不请求外发授权' '### Reviewer 启动权限' "$skill_dir/SKILL.md" 'preflight only for actual launches'
@@ -297,7 +301,23 @@ quiet_result="$tmp_dir/quiet-result.txt"
 quiet_stdout="$tmp_dir/quiet-stdout.txt"
 reviewer_pwd="$tmp_dir/reviewer-pwd.txt"
 reviewer_args="$tmp_dir/reviewer-args.txt"
-if PATH="$mock_bin:$PATH" MOCK_PWD_FILE="$reviewer_pwd" MOCK_ARGS_FILE="$reviewer_args" "$wrapper" --quiet-events --output "$quiet_result" uncommitted >"$quiet_stdout" &&
+if PATH="$mock_bin:$PATH" "$wrapper" --quiet-events --output "$quiet_result" uncommitted >/dev/null 2>&1; then
+  fail "direct uncommitted must not launch"
+fi
+for mode in base commit cumulative batch cross; do
+  if PATH="$mock_bin:$PATH" "$wrapper" --quiet-events --output "$quiet_result" --context facts "$mode" HEAD >/dev/null 2>&1; then
+    fail "direct $mode must not launch"
+  fi
+done
+python3 "$snapshot_helper" --project-root "$repo_physical" --baseline HEAD --inventory >"$tmp_dir/before"
+python3 "$skill_dir/scripts/review_coverage.py" "$tmp_dir/before" "$(printf '%064d' 0)" >"$tmp_dir/manifest"
+task_id=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["next"]["id"])' "$tmp_dir/manifest")
+assignment=(--context facts assigned "$tmp_dir/manifest" "$task_id")
+assert_rejects "wrong task ID" --quiet-events --output "$quiet_result" --context facts assigned "$tmp_dir/manifest" wrong
+if PATH="$mock_bin:$PATH" MOCK_PWD_FILE="$reviewer_pwd" MOCK_ARGS_FILE="$reviewer_args" "$wrapper" --quiet-events --output "$quiet_result" "${assignment[@]}" >"$quiet_stdout" &&
+  cmp "$quiet_result.before.json" "$quiet_result.after.json" &&
+  grep -Fq "$task_id" "$reviewer_args" &&
+  grep -Fq '"status": "uncovered"' "$quiet_result.report.json" &&
   grep -Fq 'review completed; result=' "$quiet_stdout" &&
   grep -Fq 'final reviewer result' "$quiet_result" &&
   [[ $(wc -l <"${quiet_result}.events.jsonl") -eq 2 ]] &&
@@ -325,16 +345,19 @@ fi
 baseline=$(git rev-parse 'HEAD^{tree}')
 git add allowed.txt && git commit -qm feature || exit 1
 for mode in batch cross; do
-  if PATH="$mock_bin:$PATH" MOCK_ARGS_FILE="$reviewer_args" "$wrapper" --quiet-events --output "$quiet_result" --context facts "$mode" "$baseline" >/dev/null &&
-    grep -Fq "frozen baseline tree $baseline" "$reviewer_args" &&
-    grep -Fq 'Never certify cumulative coverage' "$reviewer_args" &&
-    grep -Fq 'concrete behavior and code evidence' "$reviewer_args" &&
-    grep -Fxq 'read-only' "$reviewer_args"; then
-    pass "$mode preserves baseline, evidence and sandbox constraints"
+  "$wrapper" --dry-run --context facts "$mode" "$baseline" | sed 's/\\ / /g' >"$reviewer_args"
+  assert_contains "frozen baseline tree $baseline" "$reviewer_args" "$mode baseline"
+  assert_contains 'Never certify cumulative coverage' "$reviewer_args" "$mode scope"
+  assert_contains 'concrete behavior and code evidence' "$reviewer_args" "$mode evidence"
+  assert_contains 'read-only' "$reviewer_args" "$mode sandbox"
+  if [[ "$mode" == batch ]]; then
+    assert_contains 'batched literal reads' "$reviewer_args" 'combine only unambiguous per-layer reads'
+    assert_contains 'retaining every ID, range and exception' "$reviewer_args" 'shared evidence preserves per-file checks'
   else
-    fail "$mode reviewer contract"
+    assert_contains 'writes and failure paths' "$reviewer_args" 'trace cross-module effects beyond reviewed internals'
   fi
 done
+assert_rejects 'changed snapshot cannot launch' --quiet-events --output "$tmp_dir/stale" "${assignment[@]}"
 printf 'another edit\n' >allowed.txt
 git add docs/nested.txt
 printf 'new\n' >new.txt
@@ -344,6 +367,7 @@ if (cd docs && PATH="$mock_bin:$PATH" MOCK_ARGS_FILE="$reviewer_args" "$wrapper"
   grep -Fxq 'read-only' "$reviewer_args" &&
   grep -Fq "frozen baseline tree $baseline" "$reviewer_args" &&
   grep -Fq 'review only those gaps and their impacts' "$reviewer_args" &&
+  grep -Fq 'Compare exact pre/post edits first' "$reviewer_args" &&
   grep -Fq 'direct dependencies and callers' "$reviewer_args" &&
   grep -Fq 'other entry points and independent implementations' "$reviewer_args" &&
   grep -Fq 'original triggers and look for regressions' "$reviewer_args" &&
@@ -393,7 +417,7 @@ fi
 
 failed_result="$tmp_dir/failed-result.txt"
 failed_stderr="$tmp_dir/failed-stderr.txt"
-PATH="$mock_bin:$PATH" MOCK_CODEX_STATUS=7 "$wrapper" --quiet-events --output "$failed_result" uncommitted >/dev/null 2>"$failed_stderr"
+PATH="$mock_bin:$PATH" MOCK_CODEX_STATUS=7 "$wrapper" --quiet-events --output "$failed_result" --context facts incremental HEAD >/dev/null 2>"$failed_stderr"
 failed_status=$?
 if [[ $failed_status -eq 7 ]] &&
   grep -Fq 'review failed with status 7' "$failed_stderr" &&
@@ -406,7 +430,7 @@ fi
 stale_result="$tmp_dir/stale-result.txt"
 printf 'stale reviewer result\n' >"$stale_result"
 stale_stderr="$tmp_dir/stale-stderr.txt"
-PATH="$mock_bin:$PATH" MOCK_SKIP_RESULT=true "$wrapper" --quiet-events --output "$stale_result" uncommitted >/dev/null 2>"$stale_stderr"
+PATH="$mock_bin:$PATH" MOCK_SKIP_RESULT=true "$wrapper" --quiet-events --output "$stale_result" --context facts incremental HEAD >/dev/null 2>"$stale_stderr"
 stale_status=$?
 if [[ $stale_status -ne 0 ]] &&
   [[ ! -s "$stale_result" ]] &&
