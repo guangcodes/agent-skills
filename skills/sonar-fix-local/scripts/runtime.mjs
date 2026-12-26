@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { runChild } from "./process.mjs";
 import { monitorScannerMemory } from "./scanner-memory.mjs";
@@ -11,7 +12,7 @@ import {
   projectKey,
   acquireProjectLock,
   watchStartup,
-  acquireScanLock,
+  acquireRunScanLock,
   assertProjectLock,
   readProjectLock,
   claimProjectCleanup,
@@ -57,11 +58,16 @@ async function docker(args, host, signal) {
 async function logged(args, log, host, signal) {
   throwIfAborted(signal);
   const fd = fs.openSync(log, "w", 0o600);
+  const hash = args[0] === "run" ? createHash("sha256") : null;
   try {
     const { code } = await runChild("docker", host ? ["--host", host, ...args] : args, {
-      env: dockerEnvironment(host), stdio: ["ignore", fd, fd], signal,
+      env: dockerEnvironment(host), signal,
+      stdio: hash ? undefined : ["ignore", fd, fd],
+      // Bind each complete line before the log can be replaced or truncated.
+      onOutput: hash ? data => { hash.update(data); fs.writeFileSync(fd, data); } : undefined,
     });
     if (code !== 0) throw Error("Docker 操作失败；检查个人目录日志：" + path.basename(log));
+    return hash?.digest("hex");
   } finally {
     fs.closeSync(fd);
   }
@@ -514,17 +520,7 @@ export async function scan(run, signal) {
   const nodeHeapMiB = scannerMemorySetting("SFL_SCANNER_NODE_HEAP_MIB", 2560);
   if (memoryMiB - nodeHeapMiB <= SCANNER_JAVA_HEAP_MIB)
     throw Error("扫描容器内存必须大于 Node 与 Java 堆上限之和，并留出堆外开销");
-  const raw = read(path.join(run, "state.json"));
-  const identity = raw.projectIdentity || projectIdentity(raw.root);
-  // Rejection is outside the cleanup catch: this invocation has not claimed
-  // the active scan and must never tear down its resources, even on abort.
-  const releaseScan = acquireScanLock({
-    projectIdentity: identity,
-    projectKey: raw.projectKey || projectKey(identity),
-    runId: raw.id,
-    runDir: run,
-    docker: raw.docker,
-  }, { lockRoot: lockRootFor(raw), currentDocker: raw.docker });
+  const releaseScan = acquireRunScanLock(run);
   let operation;
   try { operation = claimRunScan(run, signal); }
   catch (error) { releaseScan?.(); throw error; }
@@ -572,7 +568,6 @@ export async function scan(run, signal) {
     read(path.join(run, "config-parity.json"));
     const receipt = read(path.join(run, "coverage-receipt.json"));
     const manifest = read(path.join(run, "source-manifest.json"));
-    const { createHash } = await import("node:crypto");
     const lcov = fs.readFileSync(path.join(run, "source/coverage/lcov.info"));
     if (
       receipt.sourceFingerprint !== manifest.sourceFingerprint ||
@@ -603,11 +598,12 @@ export async function scan(run, signal) {
         ? serializeCsvValues(onlineExclusions.values)
         : (onlineExclusions?.value ?? "");
     throwIfAborted(signal);
+    let scannerLogHash;
     const memory = monitorScannerMemory(run, {
       docker, signal, memoryLimitMiB: memoryMiB, nodeHeapMiB, javaHeapMiB: SCANNER_JAVA_HEAP_MIB,
     });
     try {
-      await logged([
+      scannerLogHash = await logged([
         "run",
         "--rm",
         "--name",
@@ -677,6 +673,7 @@ export async function scan(run, signal) {
         save(path.join(run, "analysis-success.json"), {
           task,
           analysisId: data.task.analysisId,
+          scannerLogHash,
         });
         const result = await collectLocal(run, { signal });
         throwIfAborted(signal);
@@ -742,10 +739,11 @@ if (
           issues: r.issues.length,
           hotspots: r.hotspots.length,
           snapshotMatchesCurrent: r.snapshotMatchesCurrent,
+          scanComplete: r.scanAudit.complete,
           newCodeGateEvaluated: false,
         }),
       );
-      if (!r.snapshotMatchesCurrent) process.exitCode = 2;
+      if (!r.snapshotMatchesCurrent || !r.scanAudit.complete) process.exitCode = 2;
     } else if (mode === "stop") await stop(runPath);
     else throw Error("命令：start | scan | stop");
   } catch (e) {

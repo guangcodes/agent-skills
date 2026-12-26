@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { createInterface } from "node:readline";
 
 export function interruptionError(signal) {
   if (signal?.reason instanceof Error) return signal.reason;
@@ -14,7 +15,7 @@ export function throwIfAborted(signal) {
 // Each command owns a process group. Keep the escalation timer even if a
 // package-manager/CLI parent exits before its workers do.
 export async function runChild(command, args, {
-  cwd, env, stdio = ["ignore", "pipe", "pipe"], signal,
+  cwd, env, stdio = ["ignore", "pipe", "pipe"], signal, onOutput,
   timeoutMs = 0, graceMs = 1000,
 } = {}) {
   throwIfAborted(signal);
@@ -23,8 +24,6 @@ export async function runChild(command, args, {
     const child = spawn(command, args, { cwd, env, stdio, detached: grouped });
     let stdout = "", stderr = "", exited = false, closed = false, code, failure;
     let killTimer, timeoutTimer, stopping = false, settled = false;
-    child.stdout?.on("data", (data) => { stdout += data; });
-    child.stderr?.on("data", (data) => { stderr += data; });
     const send = (name) => {
       if (!child.pid) return;
       try {
@@ -53,6 +52,24 @@ export async function runChild(command, args, {
         finish();
       }, graceMs);
     };
+    for (const input of [child.stdout, child.stderr]) {
+      if (!input) continue;
+      if (onOutput) {
+        // Keep per-stream partial lines separate, including the final line at EOF.
+        const reader = createInterface({ input, crlfDelay: Infinity, terminal: false });
+        reader.on("error", error => stop(error));
+        reader.on("line", line => {
+          try { onOutput(line + "\n"); }
+          catch (error) { stop(error); }
+        });
+      } else {
+        input.on("error", error => stop(error));
+        input.on("data", data => {
+          if (input === child.stdout) stdout += data;
+          else stderr += data;
+        });
+      }
+    }
     const onAbort = () => stop(interruptionError(signal), signal.reason?.signal || "SIGTERM");
     child.once("error", (error) => {
       failure ||= error;

@@ -2,14 +2,16 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { loadConfig } from "./diagnose.mjs";
-import { scannerSettings, SCANNER_ONLY_SETTINGS } from "./properties.mjs";
-import { projectIdentity, projectKey, captureRunLease } from "./lock.mjs";
+import { auditScan } from "./scan-audit.mjs";
+import { loadCredentials, pages } from "./diagnose.mjs";
+import { parseProperties, scannerSettings, SCANNER_ONLY_SETTINGS } from "./properties.mjs";
+import { projectIdentity, projectKey, captureRunLease, acquireRunScanLock } from "./lock.mjs";
 import { runChild, interruptionError, throwIfAborted, timeoutSignal } from "./process.mjs";
 import { read, save } from "./state.mjs";
 export { read, save } from "./state.mjs";
+export { pages };
 export { interruptionError, throwIfAborted, waitWithSignal, timeoutSignal } from "./process.mjs";
 
 export const CACHE = path.join(os.homedir(), ".local/share/sonar-fix-local");
@@ -117,16 +119,21 @@ export function onlineClient(config, fetcher = fetch, audit = []) {
   };
 }
 export function snapshotFiles(root) {
-  const names = execFileSync(
-    "git",
-    ["ls-files", "-co", "--exclude-standard", "-z"],
-    { cwd: root },
-  )
-    .toString()
-    .split("\0")
-    .filter(Boolean);
+  const listing = spawnSync("git", ["ls-files", "-co", "--exclude-standard", "-z"],
+    { cwd: root, encoding: "utf8", maxBuffer: 32 << 20, env: { ...process.env, LC_ALL: "C" } });
+  if (listing.error) throw listing.error;
+  // A directory read failure can exit 0. Trace and deprecation notices are unrelated.
+  const diagnostic = listing.stderr.match(/^(?:warning: (?:could not open directory|could not read|unable to access|failed to |cannot )|error:|fatal:).*$/m);
+  if (listing.status !== 0 || diagnostic) throw Error("Git 文件清单不完整 " + (diagnostic?.[0] ?? listing.status));
+  const names = listing.stdout.split("\0").filter(Boolean);
   return [...new Set(names)]
-    .filter((n) => fs.existsSync(path.join(root, n)))
+    .filter(n => {
+      try { return fs.lstatSync(path.join(root, n), { throwIfNoEntry: false }); }
+      catch (error) {
+        if (error.code === "ENOTDIR") return false;
+        throw error;
+      }
+    })
     .sort();
 }
 export function fingerprint(root, names = snapshotFiles(root)) {
@@ -146,8 +153,18 @@ export function checkSnapshot(run) {
   );
 }
 export async function prepare(root, { cache = CACHE, fetcher = fetch } = {}) {
-  const config = loadConfig(fs.realpathSync(root));
-  return prepareFromConfig(root, ({ run, state }) => exportOnlineConfig(run, state, config, fetcher), { cache });
+  root = fs.realpathSync(root);
+  const credentials = loadCredentials(root);
+  const file = path.join(root, "sonar-project.properties");
+  if (!fs.lstatSync(file).isFile()) throw Error("sonar-project.properties 必须为普通文件");
+  const bytes = fs.readFileSync(file);
+  const properties = parseProperties(bytes.toString("utf8"));
+  const project = properties.get("sonar.projectKey");
+  if (!project) throw Error("缺少 sonar.projectKey");
+  scannerSettings([], properties);
+  return prepareFromConfig(root, ({ run, state }) =>
+    exportOnlineConfig(run, state, { ...credentials, project }, fetcher),
+    { cache, propertiesHash: hash(bytes) });
 }
 
 async function exportOnlineConfig(run, state, config, fetcher) {
@@ -235,9 +252,11 @@ async function exportOnlineConfig(run, state, config, fetcher) {
   }
 }
 
-export async function prepareFromConfig(root, configure, { cache = CACHE } = {}) {
+export async function prepareFromConfig(root, configure, { cache = CACHE, propertiesHash } = {}) {
   root = fs.realpathSync(root);
   const names = snapshotFiles(root);
+  if (propertiesHash && !names.includes("sonar-project.properties"))
+    throw Error("源码清单缺少 sonar-project.properties");
   // 凭据文件即使意外成为非忽略文件，也不进入快照。
   if (
     names.some(
@@ -286,6 +305,9 @@ export async function prepareFromConfig(root, configure, { cache = CACHE } = {})
     }).trim(),
     ...fingerprint(root, names),
   };
+  // 导出期间项目配置可能变化。复用清单哈希，再由下方复制校验绑定最终快照。
+  if (propertiesHash && manifest.files.find(([name]) => name === "sonar-project.properties")?.[1] !== propertiesHash)
+    throw Error("导出期间 sonar-project.properties 变化，丢弃本轮并重新采集");
   for (const [name] of manifest.files) {
     const dst = path.join(run, "source", name);
     fs.mkdirSync(path.dirname(dst), { recursive: true });
@@ -527,25 +549,6 @@ export async function bootstrap(run, origin, signal) {
     mode: 0o600,
   });
 }
-export async function pages(get, endpoint, params, field) {
-  const rows = [];
-  let total;
-  for (let p = 1; p <= 100; p++) {
-    const data = await get(endpoint, { ...params, p: String(p), ps: "100" });
-    if (
-      !Array.isArray(data[field]) ||
-      !Number.isInteger(data.paging?.total) ||
-      (total !== undefined && total !== data.paging.total)
-    )
-      throw Error("本机分页响应不完整或正在变化");
-    total = data.paging.total;
-    rows.push(...data[field]);
-    if (rows.length === total) return rows;
-    if (!data[field].length || rows.length > total)
-      throw Error("本机分页提前结束或总数不符");
-  }
-  throw Error("本机分页超过限制");
-}
 export async function collectLocal(run, { fetcher = fetch, signal } = {}) {
   const state = read(path.join(run, "state.json"));
   const c = read(path.join(run, "credentials.json"));
@@ -558,7 +561,8 @@ export async function collectLocal(run, { fetcher = fetch, signal } = {}) {
   )
     throw Error("本机分析未完成");
   const analysisId = before.current.analysisId;
-  if (read(path.join(run, "analysis-success.json")).analysisId !== analysisId)
+  const receipt = read(path.join(run, "analysis-success.json"));
+  if (receipt.analysisId !== analysisId)
     throw Error("本机结果不属于本次扫描任务");
   const issues = await pages(
     api,
@@ -571,6 +575,9 @@ export async function collectLocal(run, { fetcher = fetch, signal } = {}) {
     "/api/hotspots/search",
     { project: state.project, status: "TO_REVIEW" },
     "hotspots",
+  );
+  const components = await pages(
+    api, "/api/components/tree", { component: state.project, strategy: "leaves" }, "components",
   );
   const metrics = await api("/api/measures/component", {
     component: state.project,
@@ -585,11 +592,18 @@ export async function collectLocal(run, { fetcher = fetch, signal } = {}) {
     after.queue?.length
   )
     throw Error("采集期间本机分析变化");
+  const manifest = read(path.join(run, "source-manifest.json"));
+  const log = fs.readFileSync(path.join(run, "scanner.log"));
+  if (hash(log) !== receipt.scannerLogHash) throw Error("扫描日志与本次分析不匹配");
   const result = {
     analysisId,
     project: state.project,
-    sourceFingerprint: read(path.join(run, "source-manifest.json"))
-      .sourceFingerprint,
+    sourceFingerprint: manifest.sourceFingerprint,
+    scanAudit: auditScan(
+      manifest.files, fs.readFileSync(path.join(run, "source/sonar-project.properties"), "utf8"),
+      read(path.join(run, "config/settings.json")).settings, components,
+      log.toString("utf8"),
+    ),
     snapshotMatchesCurrent: checkSnapshot(run),
     newCodeGateEvaluated: false,
     newCodeGateNote:
@@ -749,18 +763,21 @@ if (
         throw Error("格式：coverage <run> <lcov-path> -- <command...>");
       await generateCoverage(arg, rest[0], rest.slice(2), controller.signal);
     } else if (mode === "collect") {
-      const lease = captureRunLease(arg);
+      const releaseScan = acquireRunScanLock(arg);
+      if (!releaseScan) throw Error("缺少当前 run 的项目锁，拒绝单独读取");
       let r;
       try {
         r = await collectLocal(arg, { signal: controller.signal });
       } catch (error) {
         try {
           const { cleanupRun } = await import("./runtime.mjs");
-          await cleanupRun(arg, lease);
+          await cleanupRun(arg, { holderToken: releaseScan.holderToken });
         } catch (cleanupError) {
           throw Error(`${error.message}；当前 run 清理失败：${cleanupError.message}`);
         }
         throw error;
+      } finally {
+        releaseScan();
       }
       console.log(
         JSON.stringify({
@@ -768,10 +785,11 @@ if (
           issues: r.issues.length,
           hotspots: r.hotspots.length,
           snapshotMatchesCurrent: r.snapshotMatchesCurrent,
+          scanComplete: r.scanAudit.complete,
           newCodeGateEvaluated: false,
         }),
       );
-      if (!r.snapshotMatchesCurrent) process.exitCode = 2;
+      if (!r.snapshotMatchesCurrent || !r.scanAudit.complete) process.exitCode = 2;
     } else
       throw Error("命令：prepare | bootstrap | check | coverage | collect");
   } catch (e) {

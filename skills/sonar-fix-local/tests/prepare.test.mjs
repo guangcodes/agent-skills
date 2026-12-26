@@ -6,7 +6,7 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { prepare, read } from "../scripts/local.mjs";
 
-function fixture(t, settings, { yaml = false, languages = [] } = {}) {
+function fixture(t, settings, { yaml = false, languages = [], onFirstGet } = {}) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "sonar-prepare-test-"));
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   const root = path.join(base, "project");
@@ -40,6 +40,7 @@ function fixture(t, settings, { yaml = false, languages = [] } = {}) {
   const calls = [];
   const fetcher = async (url, options) => {
     calls.push(url);
+    if (calls.length === 1) onFirstGet?.(root);
     assert.equal(options.method, "GET");
     assert.equal(options.redirect, "error");
     assert.equal(url.origin, "https://sonar.rydev.work");
@@ -89,6 +90,34 @@ function fixture(t, settings, { yaml = false, languages = [] } = {}) {
     prepare: () => prepare(root, { cache: path.join(base, "cache"), fetcher }),
   };
 }
+
+test("prepare 在首次 GET 前拒绝 Scanner 不支持的续行及无效本地参数", async (t) => {
+  const f = fixture(t, []);
+  for (const [setting, error] of [
+    ["sonar.exclusions=src/**,\\\n  tests/**", /不支持续行/],
+    ["sonar.filesize.limit=large", /整数字符串/],
+  ]) {
+    fs.writeFileSync(path.join(f.root, "sonar-project.properties"), "sonar.projectKey=one\n" + setting);
+    await assert.rejects(f.prepare(), error);
+    assert.equal(f.calls.length, 0);
+  }
+});
+
+test("导出期间项目标识发生变化时不接受错配快照", async (t) => {
+  const writeProject = (root, key) =>
+    fs.writeFileSync(path.join(root, "sonar-project.properties"), "sonar.projectKey=" + key);
+  const f = fixture(t, [], { onFirstGet: root => writeProject(root, "two") });
+  writeProject(f.root, "one");
+  await assert.rejects(f.prepare(), /变化/);
+  assert.equal(f.calls.find(u => u.pathname === "/api/qualityprofiles/search").searchParams.get("project"), "one");
+});
+
+test("快照无法包含项目配置时不发起 GET", async (t) => {
+  const f = fixture(t, []);
+  fs.appendFileSync(path.join(f.root, ".gitignore"), "sonar-project.properties\n");
+  await assert.rejects(f.prepare(), /清单缺少 sonar-project.properties/);
+  assert.equal(f.calls.length, 0);
+});
 
 test("严格 umask 下 YAML 插件仍可供容器读取，运行目录保持私有", async (t) => {
   const previous = process.umask(0o077);

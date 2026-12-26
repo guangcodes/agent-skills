@@ -47,7 +47,10 @@ function client({ revision = 'current', changed = false, status = 200 } = {}) {
     else if (u.pathname.endsWith('/project_status')) body = { projectStatus: { status: 'ERROR', conditions: [] } };
     else if (u.pathname.endsWith('/issues/search')) {
       assert.equal(u.searchParams.get('componentKeys'), 'business-admin');
-      body = { paging: { total: 101 }, issues: Array.from({ length: u.searchParams.get('p') === '1' ? 100 : 1 }, () => ({ rule: 'typescript:S3776', component: 'business-admin:app.ts', line: 3, message: 'complexity' })) };
+      const page = u.searchParams.get('p');
+      body = { paging: { total: 101 }, issues: Array.from({ length: page === '1' ? 100 : 1 }, (_, i) => ({
+        key: page + '-' + i, rule: 'typescript:S3776', component: 'business-admin:app.ts', line: 3, message: 'complexity',
+      })) };
     } else body = { paging: { total: 0 }, hotspots: [] };
     return { ok: status === 200, status, json: async () => body };
   }};
@@ -88,6 +91,16 @@ test('历史诊断拒绝分页期间总数变化及返回条数超过总数', as
 test('旧提交或诊断期间分析发生变化时不允许据此修复', async () => {
   assert.equal((await collect(config, 'current', client({ revision: 'old' }).fetcher)).safeToFix, false);
   assert.equal((await collect(config, 'current', client({ changed: true }).fetcher)).safeToFix, false);
+});
+test('历史诊断拒绝跨页重复的 Issue 或 Hotspot key', async () => {
+  for (const field of ['issues', 'hotspots']) {
+    const base = client();
+    await assert.rejects(collect(config, 'current', async (url, options) => {
+      if (new URL(url).pathname === '/api/' + field + '/search')
+        return { ok: true, json: async () => ({ paging: { total: 2 }, [field]: [{ key: 'same' }] }) };
+      return base.fetcher(url, options);
+    }), /分页.*重复/);
+  }
 });
 test('401/403 不泄露 token 或远端响应', async () => {
   for (const status of [401, 403]) {
