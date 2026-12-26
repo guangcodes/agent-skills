@@ -785,6 +785,30 @@ raise SystemExit(int(os.environ.get("FAKE_REVIEW_EXIT", "0")))
         )
         self.assertIn("requirements baseline", result["error"])
 
+    def test_direct_dependency_requires_exact_tracked_names_in_a_batch(self):
+        unusual = "lib/:dep[*]\n.txt"
+        (self.root / "lib").mkdir()
+        (self.root / unusual).write_text("dependency\n", encoding="utf-8")
+        self.git("add", "lib")
+        self.git("commit", "-qm", "add literal dependency")
+        self.state = Path(self.temp_dir.name) / "literal-state.json"
+        self.init_state(self.state, baseline=self.git("rev-parse", "HEAD").strip())
+        self.begin()
+        self.record_review([self.finding("dependency-fix")])
+        paths_file = Path(self.temp_dir.name) / "paths.json"
+        args = ("extend-scope", "--state", str(self.state), "--paths-file", str(paths_file),
+                "--reason", "direct_dependency")
+        before = self.state.read_bytes()
+        for invalid in ("lib", "lib/*", ":(glob)lib/*"):
+            with self.subTest(invalid=invalid):
+                paths_file.write_text(json.dumps(["dependency.txt", invalid]))
+                result = self.invoke(*args, expected=2)
+                self.assertIn("existing tracked file", result["error"])
+                self.assertEqual(self.state.read_bytes(), before)
+        paths_file.write_text(json.dumps(["dependency.txt", unusual]))
+        result = self.invoke(*args)
+        self.assertEqual(result["scope_extensions"][-1]["paths"], ["dependency.txt", unusual])
+
     def test_direct_dependency_cannot_be_authorized_after_it_changed(self):
         self.begin()
         self.record_review([self.finding("dependency-fix")])
