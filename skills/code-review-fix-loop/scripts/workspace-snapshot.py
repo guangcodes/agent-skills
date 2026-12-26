@@ -4,11 +4,14 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
 import re
+import shutil
 import stat
+import tempfile
 import subprocess
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -24,12 +27,15 @@ def git_environment() -> dict[str, str]:
     return environment
 
 
-def run_git(root: Path, *args: str) -> bytes:
+def run_git(root: Path, *args: str, index=None) -> bytes:
+    env = git_environment()
+    if index is not None:
+        env["GIT_INDEX_FILE"] = str(index)
     try:
         return subprocess.run(
             ["git", "-C", str(root), *args],
             check=True,
-            env=git_environment(),
+            env=env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -92,7 +98,7 @@ def collect_workspace_paths(root: Path, baseline_tree: str, *, order=None) -> di
         "--name-only",
         "-z",
         resolved_baseline,
-        "HEAD",
+        head,
         "--",
     )
     staged_raw = run_git(
@@ -103,7 +109,7 @@ def collect_workspace_paths(root: Path, baseline_tree: str, *, order=None) -> di
         "--no-renames",
         "--name-only",
         "-z",
-        "HEAD",
+        head,
         "--",
     )
     unstaged_raw = run_git(
@@ -153,19 +159,34 @@ def parse_gitlink_paths(raw: bytes) -> list[str]:
     return sorted(set(gitlinks))
 
 
-def tracked_gitlink_paths(root: Path, baseline_tree: str) -> list[str]:
+def list_path_metadata(root: Path, paths: list[str], *args: str) -> bytes:
+    if not paths:
+        return b""
+    # Large literal lists cost more to match than a single metadata scan.
+    if len(paths) > 128:
+        return run_git(root, *args)
+    try:
+        return run_git(root, "--literal-pathspecs", *args, "--", *paths)
+    except ValueError as exc:
+        if not isinstance(exc.__cause__, OSError) or exc.__cause__.errno != errno.E2BIG:
+            raise
+        # Metadata only. Callers check exact path membership even after this fallback.
+        return run_git(root, *args)
+
+
+def tracked_gitlink_paths(
+    root: Path, baseline_tree: str, head: str, changed: list[str],
+) -> list[str]:
     sources = (
-        run_git(root, "ls-files", "--stage", "-z"),
-        run_git(root, "ls-tree", "-r", "-z", baseline_tree),
-        run_git(root, "ls-tree", "-r", "-z", "HEAD"),
+        ("ls-files", "--stage", "-z"),
+        ("ls-tree", "-r", "-z", baseline_tree),
+        ("ls-tree", "-r", "-z", head),
     )
-    return sorted(
-        {
-            path
-            for raw in sources
-            for path in parse_gitlink_paths(raw)
-        }
-    )
+    return sorted({
+        path
+        for args in sources
+        for path in parse_gitlink_paths(list_path_metadata(root, changed, *args))
+    })
 
 
 def reject_changed_gitlinks(changed: list[str], gitlinks: list[str]) -> None:
@@ -180,22 +201,57 @@ def reject_changed_gitlinks(changed: list[str], gitlinks: list[str]) -> None:
 def read_screened_diff(
     root: Path,
     diff_args: tuple[str, ...],
-    screened_paths: list[str],
+    screened_paths: list[str], *, mutable_index=True,
 ) -> bytes:
     if not screened_paths:
         return b""
     literal_pathspecs = [f":(literal){item}" for item in screened_paths]
-    return run_git(root, *diff_args, "--", *literal_pathspecs)
+    args = (*diff_args, "--", *literal_pathspecs)
+    if not mutable_index:
+        return run_git(root, *args)  # Both endpoints are immutable.
+    # A literal file path also selects new descendants. Pin the index
+    # used by both --name-only and the patch read, including unstaged paths.
+    index_path = run_git(root, "rev-parse", "--git-path", "index")
+    if not index_path.endswith(b"\n"):
+        raise ValueError("unterminated Git index path")
+    source = root / os.fsdecode(index_path[:-1])
+    # gettempdir() probes candidates by writing. Check containment first.
+    candidates = [os.environ.get(k) for k in ("TMPDIR", "TEMP", "TMP")]
+    temp_root = None
+    for candidate in [*candidates, "/tmp", "/private/tmp", "/var/tmp"]:
+        if not candidate:
+            continue
+        try:
+            directory = Path(candidate).resolve(strict=True)
+            if (directory.is_dir() and os.access(directory, os.W_OK | os.X_OK)
+                    and not any(root.samefile(d) for d in (directory, *directory.parents))):
+                temp_root = directory
+                break
+        except (OSError, RuntimeError):
+            continue
+    if not temp_root:
+        raise ValueError("no external temporary directory")
+    with tempfile.TemporaryDirectory(dir=temp_root) as directory:
+        index = Path(directory) / "index"
+        if source.exists():
+            with source.open("rb") as original, index.open("xb") as pinned:
+                metadata = os.fstat(original.fileno())
+                shutil.copyfileobj(original, pinned)
+            os.utime(index, ns=(metadata.st_atime_ns, metadata.st_mtime_ns))
+        names = run_git(root, "diff", "--name-only", "-z", *args[1:], index=index)
+        if sorted(os.fsdecode(n) for n in names.split(b"\0") if n) != sorted(screened_paths):
+            raise ValueError("screened diff paths changed")
+        return run_git(root, *args, index=index)
 
 
 def compute_workspace_digest(root: Path, paths: dict[str, Any], inventory=None, order=None) -> str:
     reject_changed_gitlinks(
         paths["changed_paths"],
-        tracked_gitlink_paths(root, paths["baseline_tree"]),
+        tracked_gitlink_paths(root, paths["baseline_tree"], paths["head"], paths["changed_paths"]),
     )
     def layer_diff(layer, *revisions):
         args = ("diff", "--ignore-submodules=none", "--no-renames", "--binary", *revisions)
-        patch = read_screened_diff(root, args, paths[layer + "_paths"])
+        patch = read_screened_diff(root, args, paths[layer + "_paths"], mutable_index=layer != "committed")
         if inventory is not None:
             names = order[layer]
             # A type change emits adjacent deletion and creation sections
@@ -220,8 +276,8 @@ def compute_workspace_digest(root: Path, paths: dict[str, Any], inventory=None, 
                                           rb"(?m)^(?:\x1b\[[0-9;]*m)*@@ ", chunk)]))
         return patch
 
-    committed = layer_diff("committed", paths["baseline_tree"], "HEAD")
-    staged = layer_diff("staged", "--cached", "HEAD")
+    committed = layer_diff("committed", paths["baseline_tree"], paths["head"])
+    staged = layer_diff("staged", "--cached", paths["head"])
     unstaged = layer_diff("unstaged")
     digest = hashlib.sha256()
     digest.update(b"baseline\0")
@@ -251,8 +307,10 @@ def compute_workspace_digest(root: Path, paths: dict[str, Any], inventory=None, 
     return digest.hexdigest()
 
 
-def compute_workspace_snapshot(root: Path, baseline_tree: str, *, inventory=False) -> dict[str, Any]:
+def compute_workspace_snapshot(root: Path, baseline_tree: str, *, inventory=False, screened=None) -> dict[str, Any]:
     paths = collect_workspace_paths(root, baseline_tree)
+    if screened is not None and any(screened[k] != v for k, v in paths.items()):
+        raise ValueError("workspace paths changed before snapshot")
     first_digest = compute_workspace_digest(root, paths)
     order = {} if inventory else None
     confirmed_paths = collect_workspace_paths(root, paths["baseline_tree"], order=order)
@@ -261,7 +319,7 @@ def compute_workspace_snapshot(root: Path, baseline_tree: str, *, inventory=Fals
     entries = [] if inventory else None
     second_digest = compute_workspace_digest(root, confirmed_paths, entries, order)
     final_paths = collect_workspace_paths(root, paths["baseline_tree"])
-    if final_paths != confirmed_paths or second_digest != first_digest:
+    if final_paths != confirmed_paths or second_digest != first_digest or current_head(root) != paths["head"]:
         raise ValueError("workspace contents changed while computing snapshot")
     return {
         **({"inventory": entries} if inventory else {}),
