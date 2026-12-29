@@ -6,8 +6,9 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { execFileSync, spawnSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { fingerprint, save } from "../scripts/local.mjs";
+import { checkSnapshot, fingerprint, generateCoverage, read, save } from "../scripts/local.mjs";
 import { acquireProjectLock, projectIdentity, projectKey } from "../scripts/lock.mjs";
+import { projectTarget, worktree } from "../scripts/worktree.mjs";
 import http from "node:http";
 
 const runtime = fileURLToPath(
@@ -27,15 +28,18 @@ function fixture(t, properties = "sonar.projectKey=online-project\n") {
   fs.mkdirSync(path.join(root, "node_modules"));
   fs.writeFileSync(path.join(root, "business.ts"), "export const total = 1;\n");
   fs.writeFileSync(path.join(root, "sonar-project.properties"), properties);
+  for (const name of [".gitignore", "business.ts"])
+    fs.copyFileSync(path.join(root, name), path.join(run, "source", name));
   fs.writeFileSync(
     path.join(run, "source/sonar-project.properties"),
     properties,
   );
   const id = "0123456789abcdef",
     network = `sfl-${id}`;
+  const target = worktree(root);
   save(path.join(run, "state.json"), {
     id,
-    root,
+    ...target,
     cache: path.join(base, "cache"),
     lockRoot: path.join(base, "locks"),
     projectIdentity: projectIdentity(root),
@@ -53,7 +57,7 @@ function fixture(t, properties = "sonar.projectKey=online-project\n") {
       daemonId: "fixture-daemon",
     },
   });
-  const manifest = fingerprint(root);
+  const manifest = { ...target, ...fingerprint(root) };
   save(path.join(run, "source-manifest.json"), manifest);
   save(path.join(run, "config-parity.json"), {});
   save(path.join(run, "config/settings.json"), {
@@ -64,6 +68,8 @@ function fixture(t, properties = "sonar.projectKey=online-project\n") {
   const lcov = "SF:business.ts\nDA:1,1\nend_of_record\n";
   fs.writeFileSync(path.join(run, "source/coverage/lcov.info"), lcov);
   save(path.join(run, "coverage-receipt.json"), {
+    ...target,
+    project: `sonar-fix-local-${id}`,
     sourceFingerprint: manifest.sourceFingerprint,
     reportHash: crypto.createHash("sha256").update(lcov).digest("hex"),
   });
@@ -234,7 +240,7 @@ if (args[0] === 'context') {
 `,
     { mode: 0o700 },
   );
-  function execute(command, mode, envOverrides = {}, script = runtime) {
+  function execute(command, mode, envOverrides = {}, script = runtime, { cwd, args = [] } = {}) {
     const env = {
       ...process.env,
       PATH: `${bin}${path.delimiter}${process.env.PATH}`,
@@ -244,8 +250,8 @@ if (args[0] === 'context') {
     delete env.DOCKER_HOST;
     delete env.DOCKER_CONTEXT;
     Object.assign(env, envOverrides);
-    return spawnSync(process.execPath, [script, command, run], {
-      env,
+    return spawnSync(process.execPath, [script, command, run, ...args], {
+      cwd, env,
       encoding: "utf8",
     });
   }
@@ -421,8 +427,15 @@ test("Scanner 继承线上数组时保留逗号、引号和空白边界", (t) =>
 for (const genericCoverageCopied of [false, true])
 test(`仅覆盖率扫描清空继承的 XML 路径：通用覆盖率 XML ${genericCoverageCopied ? "已复制" : "缺失"}`, (t) => {
   const f = fixture(t, "sonar.projectKey=online\nsonar.testExecutionReportPaths=coverage/sonar-report.xml\nsonar.coverageReportPaths=coverage/sonar.xml\nsonar.typescript.lcov.reportPaths=coverage/old.info\n");
-  if (genericCoverageCopied)
-    fs.writeFileSync(path.join(f.run, "source/coverage/sonar.xml"), '<coverage version="1"/>');
+  if (genericCoverageCopied) {
+    fs.mkdirSync(path.join(f.root, "coverage"));
+    for (const base of [f.root, path.join(f.run, "source")])
+      fs.writeFileSync(path.join(base, "coverage/sonar.xml"), '<coverage version="1"/>');
+    const manifest = { ...worktree(f.root), ...fingerprint(f.root) };
+    save(path.join(f.run, "source-manifest.json"), manifest);
+    const receipt = path.join(f.run, "coverage-receipt.json");
+    save(receipt, { ...JSON.parse(fs.readFileSync(receipt, "utf8")), sourceFingerprint: manifest.sourceFingerprint });
+  }
   f.execute("scan", "capture");
   assert.equal(fs.existsSync(path.join(f.run, "source/coverage/sonar-report.xml")), false);
   const args = JSON.parse(fs.readFileSync(path.join(f.run, "scanner-args.json")));
@@ -440,6 +453,73 @@ test("覆盖率凭证失效后 Scanner 不得启动扫描", (t) => {
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /coverage-receipt\.json/);
   assert.equal(fs.existsSync(path.join(f.run, "scanner-args.json")), false);
+});
+for (const name of ["lcov.info", "LCOV.info"])
+test(`已跟踪的 ${name} 保留原字节，Scanner 挂载新生成的 LCOV`, async (t) => {
+  const f = fixture(t);
+  const tracked = "SF:business.ts\nDA:1,0\nend_of_record\n";
+  const generated = "SF:business.ts\nDA:1,2\nend_of_record\n";
+  const relative = `coverage/${name}`;
+  const snapshotFile = path.join(f.run, "source", relative);
+  fs.mkdirSync(path.join(f.root, "coverage"));
+  fs.writeFileSync(path.join(f.root, relative), tracked);
+  execFileSync("git", ["add", relative], { cwd: f.root });
+  fs.unlinkSync(path.join(f.run, "source/coverage/lcov.info"));
+  fs.writeFileSync(snapshotFile, tracked);
+  fs.linkSync(snapshotFile, path.join(f.run, "lcov.info"));
+  save(path.join(f.run, "source-manifest.json"), { ...worktree(f.root), ...fingerprint(f.root) });
+  const raw = path.join(f.base, "fresh.info");
+  await generateCoverage(f.run, raw, [
+    process.execPath, "-e", 'require("node:fs").writeFileSync(process.argv[1], process.argv[2])', raw, generated,
+  ]);
+  assert.equal(fs.readFileSync(snapshotFile, "utf8"), tracked);
+  assert.equal(fs.readFileSync(path.join(f.run, "lcov.info"), "utf8"), generated);
+  assert.equal(checkSnapshot(f.run), true);
+  f.execute("scan", "capture");
+  const args = read(path.join(f.run, "scanner-args.json"));
+  assert.ok(args.includes(`${f.run}/lcov.info:/tmp/sonar-fix-local-lcov.info:ro`));
+  assert.ok(args.includes("-Dsonar.javascript.lcov.reportPaths=/tmp/sonar-fix-local-lcov.info"));
+});
+test("Scanner 挂载绑定 worktree 的依赖，拒绝同一 HEAD 的主工作区覆盖率凭证", (t) => {
+  const f = fixture(t);
+  const git = (...args) => execFileSync("git", args, { cwd: f.root, encoding: "utf8" }).trim();
+  git("add", ".");
+  git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "seed");
+  git("switch", "-q", "--detach");
+  const linked = path.join(fs.realpathSync(f.base), "linked");
+  git("worktree", "add", "-q", "--detach", linked);
+  const project = path.join(linked, "app");
+  fs.mkdirSync(path.join(project, "node_modules"), { recursive: true });
+  for (const name of [".gitignore", "business.ts", "sonar-project.properties"])
+    fs.copyFileSync(path.join(linked, name), path.join(project, name));
+  const target = projectTarget(project);
+  const stateFile = path.join(f.run, "state.json");
+  const manifestFile = path.join(f.run, "source-manifest.json");
+  const receiptFile = path.join(f.run, "coverage-receipt.json");
+  const scannerArgs = path.join(f.run, "scanner-args.json");
+  const update = (file, fields) => save(file, { ...JSON.parse(fs.readFileSync(file, "utf8")), ...fields });
+  update(stateFile, target);
+  update(manifestFile, target);
+  const run = () => f.execute("scan", "capture", {}, runtime, { cwd: f.root, args: ["--worktree", linked] });
+  update(receiptFile, worktree(f.root));
+  const foreign = run();
+  assert.equal(foreign.status, 1, foreign.stderr);
+  assert.match(foreign.stderr, /root 不匹配.*linked.*project/);
+  assert.equal(fs.existsSync(scannerArgs), false);
+
+  update(receiptFile, target);
+  run();
+  const args = JSON.parse(fs.readFileSync(scannerArgs, "utf8"));
+  assert.ok(args.includes(`${project}/node_modules:/usr/src/node_modules:ro`));
+  assert.ok(args.some(arg => arg.endsWith("/run/source:/usr/src:ro")));
+
+  fs.unlinkSync(scannerArgs);
+  fs.writeFileSync(path.join(f.root, "business.ts"), "export const total = 2;\n");
+  fs.copyFileSync(path.join(f.root, "business.ts"), path.join(f.run, "source/business.ts"));
+  const changed = run();
+  assert.equal(changed.status, 1, changed.stderr);
+  assert.match(changed.stderr, /Scanner 源码快照与清单哈希不符：business\.ts/);
+  assert.equal(fs.existsSync(scannerArgs), false);
 });
 for (const mode of [
   "daemon-down",
@@ -683,6 +763,40 @@ test("原 worktree 删除后 stop 仍按持久化身份清理资源、凭据和�
   assert.equal(fs.existsSync(lock.lockDir), false);
 });
 
+for (const [mode, flag] of [["scan", null], ["scan", "--branch"], ["scan", "--head"], ["coverage", "--branch"], ["collect", "--head"]])
+  test(`绑定 worktree 删除后 ${[mode, flag].filter(Boolean).join(" ")} 停止并清理当前 run`, async (t) => {
+    const f = fixture(t);
+    const lock = await lockFixture(t, f);
+    const root = worktree(f.root).root;
+    fs.rmSync(root, { recursive: true });
+    const options = ["--worktree", root, ...(flag ? [flag, "expected"] : [])];
+    const args = mode === "coverage" ? ["coverage/lcov.info", ...options, "--", process.execPath] : options;
+    const local = fileURLToPath(new URL("../scripts/local.mjs", import.meta.url));
+    const result = f.execute(mode, "owned", {}, mode === "scan" ? runtime : local, { args });
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /project.*ENOENT/);
+    assert.equal(f.credentials().length, 0);
+    assert.equal(fs.existsSync(lock.lockDir), false);
+  });
+
+for (const [mode, flag] of [["scan", "--branch"], ["collect", "--head"]])
+  test(`无项目锁且目标失效时 ${mode} 按持久化归属清理当前 run`, (t) => {
+    const f = fixture(t);
+    const stateFile = path.join(f.run, "state.json");
+    const state = read(stateFile);
+    save(stateFile, { ...state, capturedAt: new Date().toISOString() });
+    const root = worktree(f.root).root;
+    fs.rmSync(root, { recursive: true });
+    const local = fileURLToPath(new URL("../scripts/local.mjs", import.meta.url));
+    const result = f.execute(mode, "owned", {}, mode === "scan" ? runtime : local, {
+      args: ["--worktree", root, flag, "expected"],
+    });
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, mode === "scan" ? /project.*ENOENT/ : /缺少当前 run 的项目锁/);
+    assert.equal(f.credentials().length, 0);
+    assert.ok(fs.existsSync(path.join(f.run, "removed-resources.json")));
+  });
+
 async function waitForReady(file) {
   const deadline = Date.now() + 5000;
   while (!fs.existsSync(file) && Date.now() < deadline)
@@ -901,6 +1015,7 @@ for (const holderExited of [false, true]) {
         ...state, id, network, server: `${network}-server`, proxy: `${network}-access`,
         scanner: `${network}-scanner`, project: `sonar-fix-local-${id}`,
       });
+      fs.copyFileSync(path.join(f.run, "source-manifest.json"), path.join(nextRun, "source-manifest.json"));
       const env = { ...process.env, PATH: `${f.bin}${path.delimiter}${process.env.PATH}`, FAKE_RUN: f.run, FAKE_MODE: "scan-pending" };
       delete env.DOCKER_HOST; delete env.DOCKER_CONTEXT;
       const rejected = spawnSync(process.execPath, [runtime, "start", nextRun], { env, encoding: "utf8", timeout: 6000 });
@@ -975,6 +1090,11 @@ for (const [mode, hasOriginalLease] of [["coverage", true], ["coverage", false],
     await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
     t.after(() => { server.closeAllConnections(); server.close(); });
     save(path.join(f.run, "credentials.json"), { origin: `http://127.0.0.1:${server.address().port}`, token: "old-token" });
+    if (mode === "collect")
+      save(path.join(f.run, "analysis-success.json"), {
+        ...worktree(f.root), project: "sonar-fix-local-0123456789abcdef",
+        sourceFingerprint: fingerprint(f.root).sourceFingerprint, analysisId: "old-analysis",
+      });
     const local = fileURLToPath(new URL("../scripts/local.mjs", import.meta.url));
     const worker = `const fs=require('node:fs');fs.writeFileSync(${JSON.stringify(path.join(f.run, "coverage-ready"))},'ready');setInterval(()=>{if(fs.existsSync(${JSON.stringify(path.join(f.run, "continue-coverage"))}))process.exit(7);},10);`;
     const args = mode === "coverage" ? [mode, f.run, "coverage/lcov.info", "--", process.execPath, "-e", worker] : [mode, f.run];

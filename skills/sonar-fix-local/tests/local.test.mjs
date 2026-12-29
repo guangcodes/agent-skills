@@ -22,6 +22,7 @@ import {
   collectLocal,
 } from "../scripts/local.mjs";
 import { stop } from "../scripts/runtime.mjs";
+import { worktree } from "../scripts/worktree.mjs";
 
 function fixture(t) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "sonar-local-test-"));
@@ -32,8 +33,10 @@ function fixture(t) {
   fs.mkdirSync(path.join(run, "source/coverage"), { recursive: true });
   execFileSync("git", ["init", "-q", "--template="], { cwd: root });
   fs.writeFileSync(path.join(root, "business.ts"), "export const total = 1;\n");
-  save(path.join(run, "state.json"), { root, project: "local-test" });
-  save(path.join(run, "source-manifest.json"), fingerprint(root));
+  fs.copyFileSync(path.join(root, "business.ts"), path.join(run, "source/business.ts"));
+  const target = worktree(root);
+  save(path.join(run, "state.json"), { ...target, project: "local-test" });
+  save(path.join(run, "source-manifest.json"), { ...target, ...fingerprint(root) });
   return { base, root, run };
 }
 test("Git 目录读取不完整时拒绝生成源码指纹", { skip: process.getuid?.() === 0 }, t => {
@@ -373,13 +376,17 @@ for (const failure of ["测试失败", "无法启动", "报告无效"]) {
   });
 }
 test("完整本机结果保留非空热点 ruleKey；空门禁不能报告新代码通过", async (t) => {
-  const { run } = fixture(t);
+  const { run, root } = fixture(t);
+  fs.writeFileSync(path.join(root, "sonar-project.properties"), "");
+  const manifest = { ...worktree(root), ...fingerprint(root) };
+  save(path.join(run, "source-manifest.json"), manifest);
   save(path.join(run, "credentials.json"), {
     origin: "http://127.0.0.1:19090",
     token: "local-only",
   });
   const log = "INFO ANALYSIS SUCCESSFUL";
   save(path.join(run, "analysis-success.json"), {
+    ...worktree(root), project: "local-test", sourceFingerprint: manifest.sourceFingerprint,
     analysisId: "analysis-1", scannerLogHash: createHash("sha256").update(log).digest("hex"),
   });
   fs.writeFileSync(path.join(run, "source/sonar-project.properties"), "");

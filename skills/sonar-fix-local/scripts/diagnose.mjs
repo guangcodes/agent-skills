@@ -1,4 +1,5 @@
 import { readFileSync, existsSync, realpathSync } from 'node:fs';
+import { matchProject, projectTarget, worktreeArgs } from './worktree.mjs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseEnv } from 'node:util';
@@ -87,10 +88,12 @@ export async function collect(config, head, fetcher = fetch) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   try {
-    const root = execFileSync('git', ['rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim();
-    const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim();
-    const result = await collect(loadConfig(root), head);
-    process.stdout.write(JSON.stringify(result, null, 2) + '\n');
+    const { values, positionals: [directory] } = worktreeArgs(process.argv.slice(2));
+    const target = projectTarget(directory, values);
+    if (!target.head) throw Error('目标 Git 工作区没有 HEAD');
+    const result = await collect(loadConfig(target.projectRoot), target.head);
+    matchProject(target, projectTarget(target.projectRoot));
+    process.stdout.write(JSON.stringify({ ...target, ...result }, null, 2) + '\n');
     if (!result.safeToFix) process.exitCode = 2;
   } catch (error) { process.stderr.write(error.message + '\n'); process.exitCode = 1; }
 }

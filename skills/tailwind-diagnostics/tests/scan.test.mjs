@@ -8,6 +8,12 @@ import { fileURLToPath } from "node:url";
 
 const script = fileURLToPath(new URL("../scripts/scan.mjs", import.meta.url));
 
+function fakeServer(dir) {
+  const server = path.join(dir, "server");
+  fs.writeFileSync(server, "#!" + process.execPath + "\n" + serverMain.toString() + "\nserverMain();", { mode: 0o700 });
+  return server;
+}
+
 // Exercise the transport without installing a server in the target project.
 function fixture(t, mode) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tw-lsp-"));
@@ -37,8 +43,7 @@ function fixture(t, mode) {
     fs.chmodSync(locked, 0);
   }
   if (mode === "encoding") fs.writeFileSync(path.join(root, "a.html"), Buffer.from([0xff]));
-  const server = path.join(dir, "server");
-  fs.writeFileSync(server, "#!" + process.execPath + "\n" + serverMain.toString() + "\nserverMain();", { mode: 0o700 });
+  const server = fakeServer(dir);
   const result = spawnSync(process.execPath, [script, root], { encoding: "utf8", timeout: 15000,
     env: { ...process.env, GIT_TRACE: mode === "replaced" ? path.join(dir, "missing/trace") : "1",
       MODE: mode, TAILWIND_SERVER: server, TAILWIND_TIMEOUT_MS: mode === "timeout" ? "800" : "5000",
@@ -94,6 +99,7 @@ function serverMain() {
       open = uri;
       const probe = uri.endsWith("probe.html");
       if (probe) {
+        if (mode === "switch") require("node:child_process").execFileSync("git", ["switch", "-q", "-c", "moved"]);
         const projects = mode === "unknown" ? [] : [{ config: process.cwd() + "/style.css" }];
         for (const message of ["[Global] Creating projects: " + JSON.stringify(projects), "Loaded tailwindcss v4.0.0: local"])
           send({ method: "window/logMessage", params: { type: 3, message } });
@@ -173,4 +179,94 @@ test("无效编码标注失败文件，保留完整清单并继续诊断", t => 
   const r = fixture(t, "encoding");
   assert.deepEqual([r.status, r.expected, r.received], ["incomplete", 3, 2]);
   assert.deepEqual(r.files[0], { file: "a.html", status: "failed", error: "Invalid UTF-8" });
+});
+
+test("按实际工作区绑定扫描、子包和报告，即使 HEAD 和源码相同", t => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "tw-worktree-")));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const main = path.join(dir, "main");
+  const linked = path.join(dir, "linked");
+  fs.mkdirSync(path.join(main, "pkg"), { recursive: true });
+  const git = (...args) => execFileSync("git", args, { cwd: main, encoding: "utf8" }).trim();
+  git("init", "-q", "--template=");
+  fs.writeFileSync(path.join(main, "pkg/style.css"), "/* package */");
+  fs.writeFileSync(path.join(main, "style.css"), "/* root */");
+  fs.writeFileSync(path.join(main, ".gitignore"), "node_modules/\n");
+  git("add", ".");
+  git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "seed");
+  git("switch", "-q", "--detach");
+  git("worktree", "add", "-q", "--detach", linked);
+  const head = git("rev-parse", "HEAD");
+  for (const root of [main, linked]) {
+    fs.mkdirSync(path.join(root, "node_modules/tailwindcss"), { recursive: true });
+    fs.writeFileSync(path.join(root, "node_modules/tailwindcss/package.json"), '{"version":"4.0.0"}');
+  }
+  const server = fakeServer(dir);
+  const invoke = (cwd, args, mode = "ok") => spawnSync(process.execPath, [script, ...args], {
+    cwd, encoding: "utf8", timeout: 15000, env: { ...process.env, TAILWIND_SERVER: server, MODE: mode },
+  });
+  const scan = (cwd, args, expectedRoot, expectedWorktree = expectedRoot) => {
+    const result = invoke(cwd, args);
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    const report = JSON.parse(result.stdout);
+    assert.deepEqual([report.root, report.worktree, report.branch, report.head], [expectedRoot, expectedWorktree, null, head]);
+    return report;
+  };
+  const mainReport = scan(path.join(main, "pkg"), [], main);
+  for (const args of [["--worktree", ""], ["--worktree="]]) {
+    const empty = invoke(main, args);
+    assert.equal(empty.status, 2, empty.stdout + empty.stderr);
+    const report = JSON.parse(empty.stdout);
+    assert.equal(report.status, "failed");
+    assert.deepEqual(report.files, []);
+    assert.match(report.error, /--worktree must not be empty/);
+  }
+  const alias = path.join(dir, "linked-alias");
+  fs.symlinkSync(linked, alias, "dir");
+  const linkedReport = scan(main, [alias, "--head", head], linked);
+  assert.equal(mainReport.before, linkedReport.before);
+  scan(main, ["--worktree", linked], linked);
+  scan(path.join(linked, "pkg"), [], linked);
+  scan(main, [path.join(linked, "pkg"), "style.css", "--worktree", linked], path.join(linked, "pkg"), linked);
+
+  const reportPath = path.join(dir, "report.json");
+  fs.writeFileSync(reportPath, JSON.stringify(mainReport));
+  const emptyCheck = invoke(main, ["--check", reportPath, "--worktree", ""]);
+  assert.equal(emptyCheck.status, 2, emptyCheck.stderr);
+  assert.match(emptyCheck.stderr, /--worktree must not be empty/);
+  for (const report of [mainReport, linkedReport]) {
+    fs.writeFileSync(reportPath, JSON.stringify(report));
+    const checked = invoke(main, ["--check", reportPath, "--worktree", linked]);
+    assert.equal(checked.status, report === linkedReport ? 0 : 2);
+    if (report === mainReport) assert.match(checked.stderr, /expected .*linked.*actual .*main/);
+  }
+  const differentConfig = invoke(main, [linked, "different.css", "--worktree", linked, "--check", reportPath]);
+  assert.equal(differentConfig.status, 2);
+  assert.match(differentConfig.stderr, /config mismatch.*different\.css.*style\.css/);
+  const nested = path.join(main, "lost-worktree");
+  git("worktree", "add", "-q", "--detach", nested);
+  git("worktree", "remove", nested);
+  fs.mkdirSync(nested);
+  const rebound = invoke(main, ["--worktree", nested]);
+  assert.equal(rebound.status, 2);
+  assert.match(JSON.parse(rebound.stdout).error, /worktree mismatch.*lost-worktree.*main"/);
+  const outside = path.join(linked, "outside");
+  fs.symlinkSync(path.join(main, "pkg"), outside, "dir");
+  for (const [args, error] of [
+    [[path.join(main, "pkg"), "--worktree", linked], /worktree mismatch.*linked.*main/],
+    [[outside, "--worktree", linked], /worktree mismatch.*linked.*main/],
+    [[linked, "--branch", "expected-branch"], /expected-branch.*actual null/],
+    [[linked, "--head", "missing-commit"], /missing-commit.*actual HEAD/],
+    [[path.join(dir, "missing")], /missing.*ENOENT/],
+  ]) {
+    const result = invoke(main, args);
+    assert.equal(result.status, 2);
+    assert.match(JSON.parse(result.stdout).error, error);
+  }
+  fs.unlinkSync(outside);
+  fs.writeFileSync(path.join(linked, "style.css"), "/* edited */");
+  assert.match(invoke(main, ["--check", reportPath, "--worktree", linked]).stderr, /digest mismatch/);
+  const switched = invoke(main, [linked], "switch");
+  assert.equal(switched.status, 2);
+  assert.match(JSON.parse(switched.stdout).error, /branch mismatch.*expected null.*actual "moved"/);
 });

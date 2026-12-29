@@ -10,6 +10,7 @@ import { parseProperties, scannerSettings, SCANNER_ONLY_SETTINGS } from "./prope
 import { projectIdentity, projectKey, captureRunLease, acquireRunScanLock } from "./lock.mjs";
 import { runChild, interruptionError, throwIfAborted, timeoutSignal } from "./process.mjs";
 import { read, save } from "./state.mjs";
+import { projectTarget, match, matchProject, readRunTarget, checkRunPath, worktreeArgs } from "./worktree.mjs";
 export { read, save } from "./state.mjs";
 export { pages };
 export { interruptionError, throwIfAborted, waitWithSignal, timeoutSignal } from "./process.mjs";
@@ -136,24 +137,73 @@ export function snapshotFiles(root) {
     })
     .sort();
 }
+function snapshotSourceFile(root, name) {
+  const file = path.join(root, name);
+  if (!fs.lstatSync(file).isFile() || fs.realpathSync(file) !== file)
+    throw Error(`不支持目录或符号链接源码：${name}`);
+  return file;
+}
 export function fingerprint(root, names = snapshotFiles(root)) {
-  const files = names.map((name) => {
-    const src = path.join(root, name);
-    if (!fs.lstatSync(src).isFile())
-      throw Error(`不支持目录或符号链接源码：${name}`);
-    return [name, hash(fs.readFileSync(src))];
-  });
+  const canonicalRoot = names.length ? fs.realpathSync(root) : root;
+  const files = names.map(name => [name, hash(fs.readFileSync(snapshotSourceFile(canonicalRoot, name)))]);
   return { files, sourceFingerprint: hash(JSON.stringify(files)) };
 }
 export function checkSnapshot(run) {
-  const state = read(path.join(run, "state.json"));
-  const manifest = read(path.join(run, "source-manifest.json"));
-  return (
-    fingerprint(state.root).sourceFingerprint === manifest.sourceFingerprint
-  );
+  const binding = readRunTarget(run);
+  verifyScannerSource(run, binding.manifest);
+  return snapshotMatches(binding);
 }
-export async function prepare(root, { cache = CACHE, fetcher = fetch } = {}) {
-  root = fs.realpathSync(root);
+function snapshotMatches({ target, manifest }) {
+  return fingerprint(target.projectRoot).sourceFingerprint === manifest.sourceFingerprint;
+}
+function verifyScannerSource(run, manifest) {
+  const source = path.join(run, "source");
+  if (!fs.lstatSync(source, { throwIfNoEntry: false })?.isDirectory())
+    throw Error(`Scanner 源码快照无效：预期 ${source} 为实际目录`);
+  if (hash(JSON.stringify(manifest.files)) !== manifest.sourceFingerprint)
+    throw Error("Scanner 源码清单与源码指纹不一致");
+  const remaining = new Map(manifest.files);
+  function walk(directory = "") {
+    for (const entry of fs.readdirSync(path.join(source, directory), { withFileTypes: true })) {
+      const name = directory ? directory + "/" + entry.name : entry.name;
+      if (entry.isDirectory()) {
+        // Scanner 显式排除由 prepare 创建的 Git 索引。
+        if (name !== ".git") walk(name);
+        continue;
+      }
+      if (!entry.isFile())
+        throw Error(`Scanner 源码快照包含非常规文件：${name}`);
+      // LCOV 有独立的哈希凭证。
+      if (name === "coverage/lcov.info" && !remaining.has(name)) continue;
+      if (!remaining.has(name))
+        throw Error(`Scanner 源码快照包含清单外文件：${name}`);
+      if (hash(fs.readFileSync(path.join(source, name))) !== remaining.get(name))
+        throw Error(`Scanner 源码快照与清单哈希不符：${name}`);
+      remaining.delete(name);
+    }
+  }
+  walk();
+  if (remaining.size)
+    throw Error(`Scanner 源码快照缺少清单文件：${remaining.keys().next().value}`);
+}
+function readAnalysisReceipt(run, { target, state, manifest }) {
+  const receipt = read(path.join(run, "analysis-success.json"));
+  matchProject(target, receipt);
+  match({ project: state.project, sourceFingerprint: manifest.sourceFingerprint },
+    receipt, ["project", "sourceFingerprint"]);
+  return receipt;
+}
+function checkResult(run, binding, report) {
+  const receipt = readAnalysisReceipt(run, binding);
+  const result = read(report);
+  matchProject(binding.target, result);
+  match(receipt, result, ["project", "sourceFingerprint", "analysisId"]);
+  if (!result.scanAudit?.complete || !result.snapshotMatchesCurrent)
+    throw Error("报告未通过完整性或源码一致性检查");
+}
+export async function prepare(directory, { cache = CACHE, fetcher = fetch, ...selection } = {}) {
+  const target = projectTarget(directory, selection);
+  const { projectRoot: root } = target;
   const credentials = loadCredentials(root);
   const file = path.join(root, "sonar-project.properties");
   if (!fs.lstatSync(file).isFile()) throw Error("sonar-project.properties 必须为普通文件");
@@ -164,7 +214,7 @@ export async function prepare(root, { cache = CACHE, fetcher = fetch } = {}) {
   scannerSettings([], properties);
   return prepareFromConfig(root, ({ run, state }) =>
     exportOnlineConfig(run, state, { ...credentials, project }, fetcher),
-    { cache, propertiesHash: hash(bytes) });
+    { cache, target, propertiesHash: hash(bytes) });
 }
 
 async function exportOnlineConfig(run, state, config, fetcher) {
@@ -252,8 +302,8 @@ async function exportOnlineConfig(run, state, config, fetcher) {
   }
 }
 
-export async function prepareFromConfig(root, configure, { cache = CACHE, propertiesHash } = {}) {
-  root = fs.realpathSync(root);
+export async function prepareFromConfig(directory, configure, { cache = CACHE, propertiesHash, target = projectTarget(directory) } = {}) {
+  const { projectRoot: root } = target;
   const names = snapshotFiles(root);
   if (propertiesHash && !names.includes("sonar-project.properties"))
     throw Error("源码清单缺少 sonar-project.properties");
@@ -276,14 +326,14 @@ export async function prepareFromConfig(root, configure, { cache = CACHE, proper
     );
   const id = crypto.randomBytes(8).toString("hex");
   const run = path.join(cache, "runs", id);
-  if (run === root || run.startsWith(root + path.sep))
+  if (run === target.root || run.startsWith(target.root + path.sep))
     throw Error("工具与缓存必须放项目之外");
   fs.mkdirSync(run, { recursive: true, mode: 0o700 });
   fs.chmodSync(run, 0o700);
-  const identity = projectIdentity(root);
+  const identity = projectIdentity(target.root);
   const state = {
     id,
-    root,
+    ...target,
     projectIdentity: identity,
     projectKey: projectKey(identity),
     project: `sonar-fix-local-${id}`,
@@ -298,11 +348,9 @@ export async function prepareFromConfig(root, configure, { cache = CACHE, proper
   };
   save(path.join(run, "state.json"), state);
   await configure({ run, state, names });
+  matchProject(target, projectTarget(root));
   const manifest = {
-    head: execFileSync("git", ["rev-parse", "HEAD"], {
-      cwd: root,
-      encoding: "utf8",
-    }).trim(),
+    ...target,
     ...fingerprint(root, names),
   };
   // 导出期间项目配置可能变化。复用清单哈希，再由下方复制校验绑定最终快照。
@@ -311,7 +359,7 @@ export async function prepareFromConfig(root, configure, { cache = CACHE, proper
   for (const [name] of manifest.files) {
     const dst = path.join(run, "source", name);
     fs.mkdirSync(path.dirname(dst), { recursive: true });
-    fs.copyFileSync(path.join(root, name), dst);
+    fs.copyFileSync(snapshotSourceFile(root, name), dst);
   }
   if (
     fingerprint(
@@ -321,6 +369,7 @@ export async function prepareFromConfig(root, configure, { cache = CACHE, proper
     fingerprint(root).sourceFingerprint !== manifest.sourceFingerprint
   )
     throw Error("复制期间源码变化，丢弃本轮并重新采集");
+  matchProject(target, projectTarget(root));
   save(path.join(run, "source-manifest.json"), manifest);
   save(path.join(run, "state.json"), state);
   for (const d of [".scannerwork", "node_modules", "coverage"])
@@ -549,8 +598,10 @@ export async function bootstrap(run, origin, signal) {
     mode: 0o600,
   });
 }
-export async function collectLocal(run, { fetcher = fetch, signal } = {}) {
-  const state = read(path.join(run, "state.json"));
+export async function collectLocal(run, { fetcher = fetch, signal, branch, head } = {}) {
+  const binding = readRunTarget(run, { branch, head });
+  const { target, state, manifest } = binding;
+  const receipt = readAnalysisReceipt(run, binding);
   const c = read(path.join(run, "credentials.json"));
   const api = localClient(c.origin, "Bearer " + c.token, fetcher, signal);
   const before = await api("/api/ce/component", { component: state.project });
@@ -561,7 +612,6 @@ export async function collectLocal(run, { fetcher = fetch, signal } = {}) {
   )
     throw Error("本机分析未完成");
   const analysisId = before.current.analysisId;
-  const receipt = read(path.join(run, "analysis-success.json"));
   if (receipt.analysisId !== analysisId)
     throw Error("本机结果不属于本次扫描任务");
   const issues = await pages(
@@ -592,10 +642,11 @@ export async function collectLocal(run, { fetcher = fetch, signal } = {}) {
     after.queue?.length
   )
     throw Error("采集期间本机分析变化");
-  const manifest = read(path.join(run, "source-manifest.json"));
   const log = fs.readFileSync(path.join(run, "scanner.log"));
   if (hash(log) !== receipt.scannerLogHash) throw Error("扫描日志与本次分析不匹配");
+  const snapshotMatchesCurrent = checkSnapshot(run);
   const result = {
+    ...target,
     analysisId,
     project: state.project,
     sourceFingerprint: manifest.sourceFingerprint,
@@ -604,7 +655,7 @@ export async function collectLocal(run, { fetcher = fetch, signal } = {}) {
       read(path.join(run, "config/settings.json")).settings, components,
       log.toString("utf8"),
     ),
-    snapshotMatchesCurrent: checkSnapshot(run),
+    snapshotMatchesCurrent,
     newCodeGateEvaluated: false,
     newCodeGateNote:
       "新代码门禁未评估：本轮未建立比较基线；原始 OK 不能作为通过证据",
@@ -638,7 +689,7 @@ export function normalizeLcov(data, root, files) {
       const value = line.slice(3).trim();
       const relative = path.relative(root, path.resolve(root, value));
       if (!names.has(relative))
-        throw Error("LCOV 路径不在源码快照中，停止导入");
+        throw Error(`LCOV 路径不在源码快照中，停止导入：预期 ${root} 的快照文件，实际 SF 为 ${value}`);
       count++;
       inRecord = true;
       return "SF:" + relative;
@@ -647,7 +698,29 @@ export function normalizeLcov(data, root, files) {
   if (!count || inRecord) throw Error("LCOV 不完整：缺少记录或终止标记");
   return Buffer.from(result);
 }
-export async function generateCoverage(run, report, command, signal) {
+export function coverageInput(run, manifest) {
+  const defaultPath = "coverage/lcov.info";
+  if (manifest.files.some(([name]) => {
+    const folded = name.toLowerCase();
+    return folded === defaultPath || folded.startsWith(defaultPath + "/");
+  }))
+    return { file: path.join(run, "lcov.info"), mountTo: "/tmp/sonar-fix-local-lcov.info" };
+  return { file: path.join(run, "source", defaultPath) };
+}
+function checkCoveragePath(file, root) {
+  let existing = file;
+  while (!fs.existsSync(existing)) existing = path.dirname(existing);
+  existing = fs.realpathSync(existing);
+  const cwd = fs.statSync(existing).isDirectory() ? existing : path.dirname(existing);
+  const git = spawnSync("git", ["rev-parse", "--show-toplevel"], {
+    cwd, encoding: "utf8", env: { ...process.env, LC_ALL: "C" },
+  });
+  if (git.status === 128 && /^fatal: not a git repository/m.test(git.stderr)) return;
+  if (git.status !== 0)
+    throw Error(`预期 LCOV 来源为 ${root}，实际无法核验 ${file}：${git.error?.code ?? git.stderr.trim()}`);
+  match({ root }, { root: fs.realpathSync(git.stdout.replace(/\r?\n$/, "")) }, ["root"]);
+}
+export async function generateCoverage(run, report, command, signal, refs) {
   const lease = captureRunLease(run);
   const controller = new AbortController();
   const abort = (name) => {
@@ -662,14 +735,16 @@ export async function generateCoverage(run, report, command, signal) {
   signal?.addEventListener("abort", onAbort, { once: true });
   if (signal?.aborted) onAbort();
   try {
-    const state = read(path.join(run, "state.json"));
     const receipt = path.join(run, "coverage-receipt.json");
     // 新尝试先使旧凭证失效；任一阶段失败都不能让 Scanner 继续复用旧报告。
     fs.rmSync(receipt, { force: true });
     throwIfAborted(controller.signal);
-    if (!command.length || !checkSnapshot(run))
+    const binding = readRunTarget(run, refs);
+    const { target, state, manifest } = binding;
+    if (!command.length || !snapshotMatches(binding))
       throw Error("缺少覆盖率命令或源码已经变化");
-    const src = path.resolve(state.root, report);
+    const src = path.resolve(target.projectRoot, report);
+    checkCoveragePath(src, target.root);
     const previousReport = fs.existsSync(src)
       ? fs.statSync(src, { bigint: true })
       : null;
@@ -681,7 +756,7 @@ export async function generateCoverage(run, report, command, signal) {
     let code;
     try {
       ({ code } = await runChild(command[0], command.slice(1), {
-        cwd: state.root, env, stdio: ["ignore", log, log], signal: controller.signal,
+        cwd: target.projectRoot, env, stdio: ["ignore", log, log], signal: controller.signal,
       }));
     } catch (error) {
       if (controller.signal.aborted) throw interruptionError(controller.signal);
@@ -694,6 +769,7 @@ export async function generateCoverage(run, report, command, signal) {
     if (!checkSnapshot(run))
       throw Error("覆盖率执行期间源码变化；不导入报告，重新采集或报告范围缺口");
     if (!fs.existsSync(src)) throw Error("未生成新的 LCOV，拒绝复用陈旧报告");
+    checkCoveragePath(src, target.root);
     const currentReport = fs.statSync(src, { bigint: true });
     // 内容可以完全相同，但文件必须在本次尝试中重写或被原子替换。
     // mtime 使用纳秒精度；权限等属性变化导致的 ctime 更新不算重新生成。
@@ -707,15 +783,22 @@ export async function generateCoverage(run, report, command, signal) {
       throw Error("LCOV 未重新生成，拒绝复用陈旧报告");
     const data = normalizeLcov(
       fs.readFileSync(src),
-      state.root,
-      read(path.join(run, "source-manifest.json")).files,
+      target.projectRoot,
+      manifest.files,
     );
-    fs.writeFileSync(path.join(run, "source/coverage/lcov.info"), data, {
-      mode: 0o600,
-    });
+    const output = coverageInput(run, manifest).file;
+    const temporary = fs.mkdtempSync(output + ".");
+    try {
+      const staged = path.join(temporary, "lcov.info");
+      fs.writeFileSync(staged, data, { mode: 0o600 });
+      fs.renameSync(staged, output);
+    } finally {
+      fs.rmSync(temporary, { recursive: true, force: true });
+    }
     save(receipt, {
-      sourceFingerprint: read(path.join(run, "source-manifest.json"))
-        .sourceFingerprint,
+      ...target,
+      project: state.project,
+      sourceFingerprint: manifest.sourceFingerprint,
       reportHash: hash(data),
       completedAt: new Date().toISOString(),
       command,
@@ -741,7 +824,7 @@ if (
   process.argv[1] &&
   import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href
 ) {
-  const [mode, arg, ...rest] = process.argv.slice(2);
+  const [mode, ...args] = process.argv.slice(2);
   const controller = new AbortController();
   const interrupt = (signal) => {
     const error = Error(`收到 ${signal}，停止当前操作`);
@@ -754,30 +837,42 @@ if (
     process.on("SIGTERM", onSigterm);
   }
   try {
-    if (mode === "prepare") console.log(await prepare(arg || process.cwd()));
-    else if (mode === "bootstrap") await bootstrap(arg, rest[0]);
-    else if (mode === "check") {
-      if (!checkSnapshot(arg)) throw Error("当前源码与快照不一致");
+    const separator = mode === "coverage" ? args.indexOf("--") : -1;
+    const { values, positionals: [arg, extra] } = worktreeArgs(separator < 0 ? args : args.slice(0, separator));
+    if (mode !== "prepare") {
+      if (!arg) throw Error("缺少运行目录");
+      checkRunPath(arg, values);
+    }
+    if (mode === "prepare") console.log(await prepare(arg, values));
+    else if (mode === "bootstrap") {
+      readRunTarget(arg, values);
+      await bootstrap(arg, extra);
+    } else if (mode === "check") {
+      const binding = readRunTarget(arg, values);
+      verifyScannerSource(arg, binding.manifest);
+      if (!snapshotMatches(binding)) throw Error("当前源码与快照不一致");
+      if (extra) checkResult(arg, binding, extra);
     } else if (mode === "coverage") {
-      if (rest[1] !== "--")
+      if (separator < 0)
         throw Error("格式：coverage <run> <lcov-path> -- <command...>");
-      await generateCoverage(arg, rest[0], rest.slice(2), controller.signal);
+      await generateCoverage(arg, extra, args.slice(separator + 1), controller.signal, values);
     } else if (mode === "collect") {
       const releaseScan = acquireRunScanLock(arg);
-      if (!releaseScan) throw Error("缺少当前 run 的项目锁，拒绝单独读取");
       let r;
       try {
-        r = await collectLocal(arg, { signal: controller.signal });
+        if (!releaseScan) throw Error("缺少当前 run 的项目锁，拒绝单独读取");
+        r = await collectLocal(arg, { signal: controller.signal, ...values });
       } catch (error) {
+        if (!releaseScan && !read(path.join(arg, "state.json")).capturedAt) throw error;
         try {
           const { cleanupRun } = await import("./runtime.mjs");
-          await cleanupRun(arg, { holderToken: releaseScan.holderToken });
+          await cleanupRun(arg, { holderToken: releaseScan?.holderToken ?? null });
         } catch (cleanupError) {
           throw Error(`${error.message}；当前 run 清理失败：${cleanupError.message}`);
         }
         throw error;
       } finally {
-        releaseScan();
+        releaseScan?.();
       }
       console.log(
         JSON.stringify({

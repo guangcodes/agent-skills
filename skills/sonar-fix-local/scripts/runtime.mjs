@@ -6,6 +6,7 @@ import { monitorScannerMemory } from "./scanner-memory.mjs";
 import { pathToFileURL } from "node:url";
 import { parseProperties, serializeCsvValues, scannerSettings } from "./properties.mjs";
 import { read, save } from "./state.mjs";
+import { checkRunPath, match, matchProject, readRunTarget, worktreeArgs } from "./worktree.mjs";
 import { interruptionError, throwIfAborted, waitWithSignal, timeoutSignal } from "./process.mjs";
 import {
   projectIdentity,
@@ -239,7 +240,7 @@ async function cleanupResourcesForRun(id, docker) {
     throw Error(`当前 run 资源清理后仍有残留：${JSON.stringify(after.details)}`);
 }
 
-export async function start(run, port = "19090", signal) {
+export async function start(run, port = "19090", signal, refs) {
   const operation = claimRunStartup(run, signal);
   signal = operation.signal;
   let lockAcquired = false;
@@ -248,6 +249,7 @@ export async function start(run, port = "19090", signal) {
   try {
     const { bootstrap } = await import("./local.mjs");
     throwIfAborted(signal);
+    readRunTarget(run, refs);
     let { s, docker, logged } = await runtimeFor(run, true, signal);
     throwIfAborted(signal);
     const lockRoot = lockRootFor(s);
@@ -515,7 +517,7 @@ async function cleanupSettledRun(run, holderToken) {
   }
 }
 
-export async function scan(run, signal) {
+export async function scan(run, signal, refs) {
   const memoryMiB = scannerMemorySetting("SFL_SCANNER_MEMORY_MIB", 4096);
   const nodeHeapMiB = scannerMemorySetting("SFL_SCANNER_NODE_HEAP_MIB", 2560);
   if (memoryMiB - nodeHeapMiB <= SCANNER_JAVA_HEAP_MIB)
@@ -527,8 +529,11 @@ export async function scan(run, signal) {
   signal = operation.signal;
   let cleanupOnError = false;
   try {
-    const { checkSnapshot, collectLocal, localClient } = await import("./local.mjs");
+    const { checkSnapshot, collectLocal, coverageInput, localClient } = await import("./local.mjs");
     throwIfAborted(signal);
+    // 已采集的 run 即使丢失项目锁，也可按持久化的 Docker 归属清理。
+    cleanupOnError = Boolean(releaseScan || read(path.join(run, "state.json")).capturedAt);
+    const { target, manifest } = readRunTarget(run, refs);
     const { s, docker, logged, owned } = await runtimeFor(run, false, signal);
     throwIfAborted(signal);
     const lockRoot = lockRootFor(s);
@@ -563,12 +568,16 @@ export async function scan(run, signal) {
     )
       throw Error("Sonar 网络隔离被改变");
     if (!checkSnapshot(run)) throw Error("当前源码与快照不一致，请重新采集");
-    if (!fs.existsSync(path.join(s.root, "node_modules")))
+    if (!fs.existsSync(path.join(target.projectRoot, "node_modules")))
       throw Error("项目依赖未安装；停止扫描，避免 Docker 创建原项目目录");
     read(path.join(run, "config-parity.json"));
     const receipt = read(path.join(run, "coverage-receipt.json"));
-    const manifest = read(path.join(run, "source-manifest.json"));
-    const lcov = fs.readFileSync(path.join(run, "source/coverage/lcov.info"));
+    matchProject(target, receipt);
+    match({ project: s.project }, receipt, ["project"]);
+    const coverage = coverageInput(run, manifest);
+    if (!fs.lstatSync(coverage.file, { throwIfNoEntry: false })?.isFile())
+      throw Error("覆盖率输入缺失或不是普通文件");
+    const lcov = fs.readFileSync(coverage.file);
     if (
       receipt.sourceFingerprint !== manifest.sourceFingerprint ||
       receipt.reportHash !== createHash("sha256").update(lcov).digest("hex")
@@ -637,7 +646,8 @@ export async function scan(run, signal) {
         "-v",
         `${s.cache}/scanner-cache:/opt/sonar-scanner/.sonar/cache`,
         "-v",
-        `${s.root}/node_modules:/usr/src/node_modules:ro`,
+        `${target.projectRoot}/node_modules:/usr/src/node_modules:ro`,
+        ...(coverage.mountTo ? ["-v", `${coverage.file}:${coverage.mountTo}:ro`] : []),
         SCANNER,
         `-Dsonar.host.url=http://${s.server}:9000`,
         `-Dsonar.projectKey=${s.project}`,
@@ -645,7 +655,7 @@ export async function scan(run, signal) {
         "-Dsonar.scm.disabled=true",
         "-Dsonar.scanner.skipJreProvisioning=true",
         `-Dsonar.javascript.node.maxspace=${nodeHeapMiB}`,
-        "-Dsonar.javascript.lcov.reportPaths=coverage/lcov.info",
+        `-Dsonar.javascript.lcov.reportPaths=${coverage.mountTo ?? "coverage/lcov.info"}`,
         // 只导入有凭证的 LCOV，不读取项目中未验证的覆盖率或测试执行 XML。
         "-Dsonar.typescript.lcov.reportPaths=",
         "-Dsonar.coverageReportPaths=",
@@ -671,6 +681,9 @@ export async function scan(run, signal) {
       const data = await api("/api/ce/task", { id: task });
       if (data.task?.status === "SUCCESS") {
         save(path.join(run, "analysis-success.json"), {
+          ...target,
+          project: s.project,
+          sourceFingerprint: manifest.sourceFingerprint,
           task,
           analysisId: data.task.analysisId,
           scannerLogHash,
@@ -709,8 +722,7 @@ if (
   process.argv[1] &&
   import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href
 ) {
-  const [mode, runArg, port] = process.argv.slice(2);
-  const runPath = runArg ? path.resolve(runArg) : null;
+  const [mode, ...args] = process.argv.slice(2);
   const abortController = new AbortController();
   let interrupted = false;
   let sigintListener;
@@ -730,9 +742,13 @@ if (
     process.on("SIGTERM", sigtermListener);
   }
   try {
-    if (mode === "start") await start(runPath, port, abortController.signal);
+    const { values, positionals: [runArg, port] } = worktreeArgs(args);
+    if (!runArg) throw Error("缺少运行目录");
+    const runPath = path.resolve(runArg);
+    checkRunPath(runPath, values);
+    if (mode === "start") await start(runPath, port, abortController.signal, values);
     else if (mode === "scan") {
-      const r = await scan(runPath, abortController.signal);
+      const r = await scan(runPath, abortController.signal, values);
       console.log(
         JSON.stringify({
           report: path.join(runPath, "result.json"),
