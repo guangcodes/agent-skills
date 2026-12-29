@@ -2,9 +2,10 @@ import fs from "node:fs";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { runChild } from "./process.mjs";
+import { scannerLogFilter } from "./scan-audit.mjs";
 import { monitorScannerMemory } from "./scanner-memory.mjs";
 import { pathToFileURL } from "node:url";
-import { parseProperties, serializeCsvValues, scannerSettings } from "./properties.mjs";
+import { parseProperties, serializeCsvValues, scannerSettings, scanScope } from "./properties.mjs";
 import { read, save } from "./state.mjs";
 import { checkRunPath, match, matchProject, readRunTarget, worktreeArgs } from "./worktree.mjs";
 import { interruptionError, throwIfAborted, waitWithSignal, timeoutSignal } from "./process.mjs";
@@ -56,7 +57,7 @@ async function docker(args, host, signal) {
   }
   return result.stdout;
 }
-async function logged(args, log, host, signal) {
+async function logged(args, log, host, signal, filter) {
   throwIfAborted(signal);
   const fd = fs.openSync(log, "w", 0o600);
   const hash = args[0] === "run" ? createHash("sha256") : null;
@@ -65,10 +66,19 @@ async function logged(args, log, host, signal) {
       env: dockerEnvironment(host), signal,
       stdio: hash ? undefined : ["ignore", fd, fd],
       // Bind each complete line before the log can be replaced or truncated.
-      onOutput: hash ? data => { hash.update(data); fs.writeFileSync(fd, data); } : undefined,
+      onOutput: hash ? data => {
+        data = filter(data);
+        if (!data) return;
+        hash.update(data);
+        fs.writeFileSync(fd, data);
+      } : undefined,
     });
     if (code !== 0) throw Error("Docker 操作失败；检查个人目录日志：" + path.basename(log));
     return hash?.digest("hex");
+  } catch (error) {
+    if (hash && error.code === "E2BIG")
+      throw Error("Scanner 启动参数与环境合计超限（E2BIG），无法传递完整扫描范围");
+    throw error;
   } finally {
     fs.closeSync(fd);
   }
@@ -146,7 +156,7 @@ function boundRuntime(s, signal) {
   return {
     s,
     docker: (args, commandSignal = signal) => docker(args, s.docker.host, commandSignal),
-    logged: (args, log, signal) => logged(args, log, s.docker.host, signal),
+    logged: (args, log, signal, filter) => logged(args, log, s.docker.host, signal, filter),
     owned: (name, network = false) => owned(name, s.id, network, s.docker.host, signal),
   };
 }
@@ -570,7 +580,7 @@ export async function scan(run, signal, refs) {
     if (!checkSnapshot(run)) throw Error("当前源码与快照不一致，请重新采集");
     if (!fs.existsSync(path.join(target.projectRoot, "node_modules")))
       throw Error("项目依赖未安装；停止扫描，避免 Docker 创建原项目目录");
-    read(path.join(run, "config-parity.json"));
+    const parity = read(path.join(run, "config-parity.json"));
     const receipt = read(path.join(run, "coverage-receipt.json"));
     matchProject(target, receipt);
     match({ project: s.project }, receipt, ["project"]);
@@ -593,13 +603,10 @@ export async function scan(run, signal, refs) {
       "utf8",
     );
     const properties = parseProperties(props);
-    const scanSettings = scannerSettings(
-      read(path.join(run, "config/settings.json")).settings, properties,
-    );
+    const { settings } = read(path.join(run, "config/settings.json"));
+    const scanSettings = scannerSettings(settings, properties, manifest.files, parity.profiles);
     save(path.join(run, "scanner-settings-effective.json"), scanSettings);
-    const onlineExclusions = read(
-      path.join(run, "config/settings.json"),
-    ).settings.find((setting) => setting.key === "sonar.exclusions");
+    const onlineExclusions = settings.find((setting) => setting.key === "sonar.exclusions");
     // 本地显式配置（包括空值）优先，否则继承已导出的线上配置。
     const exclusions = properties.has("sonar.exclusions")
       ? properties.get("sonar.exclusions")
@@ -615,6 +622,8 @@ export async function scan(run, signal, refs) {
       scannerLogHash = await logged([
         "run",
         "--rm",
+        // 只通过本进程接收原始输出，避免 Docker 另外保存或转发未过滤的日志。
+        "--log-driver=none",
         "--name",
         s.scanner,
         "--label",
@@ -663,7 +672,7 @@ export async function scan(run, signal, refs) {
         `-Dsonar.exclusions=${exclusions}${exclusions ? "," : ""}**/.git/**`,
         ...Object.entries(scanSettings).map(([key, value]) => `-D${key}=${value}`),
         "-Dsonar.qualitygate.wait=false",
-      ], path.join(run, "scanner.log"), signal);
+      ], path.join(run, "scanner.log"), signal, scannerLogFilter(manifest.files, scanScope(properties, settings), s.id));
     } finally {
       await memory.finish();
     }
@@ -756,6 +765,7 @@ if (
           hotspots: r.hotspots.length,
           snapshotMatchesCurrent: r.snapshotMatchesCurrent,
           scanComplete: r.scanAudit.complete,
+          dependencyAnalysis: r.scanAudit.dependencyAnalysis,
           newCodeGateEvaluated: false,
         }),
       );

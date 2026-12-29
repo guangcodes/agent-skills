@@ -384,6 +384,7 @@ test("完整本机结果保留非空热点 ruleKey；空门禁不能报告新代
     origin: "http://127.0.0.1:19090",
     token: "local-only",
   });
+  save(path.join(run, "config-parity.json"), { profiles: [] });
   const log = "INFO ANALYSIS SUCCESSFUL";
   save(path.join(run, "analysis-success.json"), {
     ...worktree(root), project: "local-test", sourceFingerprint: manifest.sourceFingerprint,
