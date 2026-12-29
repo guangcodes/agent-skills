@@ -97,6 +97,7 @@ const safeRoot = root => !root.startsWith("/") && !/[\\*?\r\n]/.test(root) && ro
 
 // Scanner 参数与事后核验必须使用同一份原始范围，不能用展开后的目录反推预期文件。
 export function scanScope(local, settings) {
+  const configured = key => local.has("sonar." + key) || settings.some(s => s.key === "sonar." + key);
   function values(key, fallback = "") {
     const name = "sonar." + key;
     const online = settings.find(s => s.key === name);
@@ -119,7 +120,7 @@ export function scanScope(local, settings) {
   const source = scope(values("sources", test.roots.length ? "" : "."), "", values("inclusions").map(pattern), testIncludes);
   const suffixes = (key, defaults) => values(key + ".file.suffixes", defaults)
     .map(s => s.startsWith(".") ? s : "." + s);
-  return { source, test, values, suffixes };
+  return { source, test, values, suffixes, configured };
 }
 
 // Scanner 在遍历目录时记录隐藏标记，源码与测试共享标记。两侧都需要

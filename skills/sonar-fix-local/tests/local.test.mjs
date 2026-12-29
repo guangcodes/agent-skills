@@ -375,9 +375,8 @@ for (const failure of ["测试失败", "无法启动", "报告无效"]) {
     assert.equal(fs.existsSync(receipt), true);
   });
 }
-test("完整本机结果保留非空热点 ruleKey；空门禁不能报告新代码通过", async (t) => {
-  const { run, root } = fixture(t);
-  fs.writeFileSync(path.join(root, "sonar-project.properties"), "");
+function localCollector({ run, root }, log, components, properties = "") {
+  fs.writeFileSync(path.join(root, "sonar-project.properties"), properties);
   const manifest = { ...worktree(root), ...fingerprint(root) };
   save(path.join(run, "source-manifest.json"), manifest);
   save(path.join(run, "credentials.json"), {
@@ -385,19 +384,18 @@ test("完整本机结果保留非空热点 ruleKey；空门禁不能报告新代
     token: "local-only",
   });
   save(path.join(run, "config-parity.json"), { profiles: [] });
-  const log = "INFO ANALYSIS SUCCESSFUL";
   save(path.join(run, "analysis-success.json"), {
     ...worktree(root), project: "local-test", sourceFingerprint: manifest.sourceFingerprint,
     analysisId: "analysis-1", scannerLogHash: createHash("sha256").update(log).digest("hex"),
   });
-  fs.writeFileSync(path.join(run, "source/sonar-project.properties"), "");
+  fs.writeFileSync(path.join(run, "source/sonar-project.properties"), properties);
   fs.writeFileSync(path.join(run, "scanner.log"), log);
   save(path.join(run, "config/settings.json"), { settings: [] });
-  const collect = () => collectLocal(run, {
+  return () => collectLocal(run, {
     fetcher: async (u) => {
       if (u.pathname === "/api/components/tree") {
         assert.equal(u.searchParams.get("strategy"), "leaves");
-        return Response.json({ paging: { total: 1 }, components: [{ path: "business.ts", language: "ts" }] });
+        return Response.json({ paging: { total: components.length }, components });
       }
       if (u.pathname === "/api/hotspots/search") {
         assert.equal(u.searchParams.get("project"), "local-test");
@@ -439,6 +437,11 @@ test("完整本机结果保留非空热点 ruleKey；空门禁不能报告新代
       return { ok: true, text: async () => JSON.stringify(data) };
     },
   });
+}
+
+test("完整本机结果保留非空热点 ruleKey；空门禁不能报告新代码通过", async (t) => {
+  const { run, root } = fixture(t);
+  const collect = localCollector({ run, root }, "INFO ANALYSIS SUCCESSFUL", [{ path: "business.ts", language: "ts" }]);
   const result = await collect();
   assert.equal(result.scanAudit.complete, true);
   fs.writeFileSync(path.join(run, "scanner.log"), "another attempt");
@@ -450,6 +453,103 @@ test("完整本机结果保留非空热点 ruleKey；空门禁不能报告新代
   assert.equal(result.snapshotMatchesCurrent, true);
   assert.equal(result.issues.length, 1);
 });
+
+test("采集结果时按已校验的 SAM 快照核对 SonarJS 延迟汇总，源码漂移不改变本轮输入", async t => {
+  const { run, root } = fixture(t);
+  const template = [
+    "Transform: AWS::Serverless-2016-10-31", "Resources:", "  Fn:",
+    "    Type: AWS::Serverless::Function", "    Properties:", "      Runtime: nodejs20.x",
+    "      InlineCode: exports.handler = () => 'PRIVATE';",
+  ].join("\n");
+  for (const dir of [root, path.join(run, "source")]) {
+    fs.writeFileSync(path.join(dir, "template.yml"), template);
+    fs.writeFileSync(path.join(dir, "ordinary.yaml"), "name: example\n");
+  }
+  const js = "INFO Sensor JavaScript/TypeScript/CSS analysis [javascript]";
+  const log = [js, "INFO 2 source files to be analyzed", js + " (done)", "INFO Sensor Generic Coverage Report",
+    "INFO 2/2 source files have been analyzed", "INFO Analysis report uploaded", "INFO EXECUTION SUCCESS"].join("\n");
+  const collect = localCollector({ run, root }, log, [
+    { path: "business.ts", language: "ts" }, { path: "template.yml", language: "yaml" },
+    { path: "ordinary.yaml", language: "yaml" },
+  ]);
+  const result = await collect();
+  assert.equal(result.scanAudit.complete, true, JSON.stringify(result.scanAudit.failed));
+  assert.equal(result.snapshotMatchesCurrent, true);
+  assert.doesNotMatch(fs.readFileSync(path.join(run, "result.json"), "utf8"), /PRIVATE|InlineCode/);
+  fs.writeFileSync(path.join(root, "template.yml"), "Runtime: python3.12\n");
+  const drift = await collect();
+  assert.equal(drift.snapshotMatchesCurrent, false);
+  assert.deepEqual(drift.scanAudit, result.scanAudit);
+  fs.writeFileSync(path.join(run, "source/template.yml"), "name: changed\n");
+  await assert.rejects(collect(), /快照与清单哈希不符/);
+});
+
+test("SonarJS 自定义 SAM 后缀不注册 YAML 语言，已注册的模板仍须匹配组件", async t => {
+  const { run, root } = fixture(t);
+  for (const dir of [root, path.join(run, "source")])
+    fs.writeFileSync(path.join(dir, "stack.sam"), "Transform: AWS::Serverless-2016-10-31\nRuntime: nodejs20.x\n");
+  const js = "INFO Sensor JavaScript/TypeScript/CSS analysis [javascript]";
+  const done = js + " (done)", final = "INFO 2/2 source files have been analyzed";
+  const log = (...events) => [js, "INFO 2 source files to be analyzed", ...events, "INFO EXECUTION SUCCESS"].join("\n");
+  const components = [{ path: "business.ts", language: "ts" }, { path: "stack.sam", language: "yaml" }];
+  const suffixes = "sonar.javascript.yaml.file.suffixes=sam";
+  const unregistered = await localCollector({ run, root }, log(final, done), components.slice(0, 1), suffixes)();
+  assert.equal(unregistered.scanAudit.complete, true);
+  assert.ok(unregistered.scanAudit.notApplicable.includes("stack.sam"));
+  const late = await localCollector({ run, root }, log(done, final), components.slice(0, 1), suffixes)();
+  assert.equal(late.scanAudit.complete, false);
+  assert.deepEqual(late.scanAudit.missing, []);
+  const collect = localCollector({ run, root }, log(done, final), components, suffixes + "\nsonar.lang.patterns.yaml=**/*.sam");
+  const result = await collect();
+  assert.equal(result.scanAudit.complete, true);
+  assert.ok(result.scanAudit.expected.includes("stack.sam"));
+  components[1].language = "ts";
+  const mismatch = await collect();
+  assert.equal(mismatch.scanAudit.complete, false);
+  assert.equal(mismatch.scanAudit.missing[0].file, "stack.sam");
+});
+
+test("无 BOM 的 UTF-16 SAM 模板按实际字节序计入计划，不能放行漏掉模板的终值", async t => {
+  const { run, root } = fixture(t);
+  const js = "INFO Sensor JavaScript/TypeScript/CSS analysis [javascript]";
+  const components = [{ path: "business.ts", language: "ts" }, { path: "template.yml", language: "yaml" }];
+  const bytes = Buffer.from("Transform: AWS::Serverless-2016-10-31\nRuntime: nodejs20.x\n", "utf16le");
+  for (const [template, properties] of [[bytes, ""], [Buffer.from(bytes).swap16(), "sonar.sourceEncoding=UTF16"]]) {
+    for (const dir of [root, path.join(run, "source")])
+      fs.writeFileSync(path.join(dir, "template.yml"), template);
+    const check = (plan, final) => localCollector({ run, root },
+      [js, plan, js + " (done)", final, "INFO EXECUTION SUCCESS"].join("\n"), components, properties)();
+    const complete = await check("INFO 2 source files to be analyzed", "INFO 2/2 source files have been analyzed");
+    const missing = await check("INFO 1 source file to be analyzed", "INFO 1/1 source file has been analyzed");
+    assert.equal(complete.scanAudit.complete, true);
+    assert.equal(missing.scanAudit.complete, false);
+  }
+});
+
+test("普通 YAML 使用 Java 编码别名时仍能采集本机报告", async t => {
+  const { run, root } = fixture(t);
+  for (const dir of [root, path.join(run, "source")])
+    fs.writeFileSync(path.join(dir, "ordinary.yml"), "name: café\n", "latin1");
+  const collect = localCollector({ run, root }, "INFO EXECUTION SUCCESS",
+    [{ path: "business.ts", language: "ts" }, { path: "ordinary.yml", language: "yaml" }],
+    "sonar.sourceEncoding=ISO8859_1");
+  assert.equal((await collect()).scanAudit.complete, true);
+});
+
+test("无法解码 YAML 时保留采集结果，仅凭组件数量不能接受延迟汇总", async t => {
+  const { run, root } = fixture(t);
+  for (const dir of [root, path.join(run, "source")])
+    fs.writeFileSync(path.join(dir, "ordinary.yml"), "name: test\n");
+  const js = "INFO Sensor JavaScript/TypeScript/CSS analysis [javascript]";
+  const done = js + " (done)", final = "INFO 1/1 source file has been analyzed";
+  const runWith = (...events) => localCollector({ run, root },
+    [js, "INFO 1 source file to be analyzed", ...events, "INFO EXECUTION SUCCESS"].join("\n"),
+    [{ path: "business.ts", language: "ts" }, { path: "ordinary.yml", language: "yaml" }],
+    "sonar.sourceEncoding=IBM437")();
+  assert.equal((await runWith(final, done)).scanAudit.complete, true);
+  assert.equal((await runWith(done, final)).scanAudit.complete, false);
+});
+
 for (const language of ["ts", "cloudformation", "kubernetes", "azureresourcemanager", "ansible", "githubactions", "azurepipelines", "json"])
 test(`${language} 规则比对按语义处理导出顺序，参数或分析器变化时失败`, (t) => {
   const { run } = fixture(t);
