@@ -90,6 +90,20 @@ SFL_SCANNER_MEMORY_MIB=5120 node <skill-directory>/scripts/runtime.mjs scan <run
 
 Scanner 容器通过 `--log-driver=none` 避免 Docker 另存或转发原始输出。工具逐行过滤后写入 `scanner.log`，只保留核验需要的事件和精简诊断，日志哈希对应实际落盘内容。不要将敏感原文带入报告。已知传感器只有在清单确认无适用输入或可选导入未配置时才可跳过。无法解释的跳过、实际语法错误或不完整的传感器记录计入 `failed`。YAML 传感器查询解析规则的提示不算语法错误。`excludedDirectories` 只统计按排除模式跳过的目录，不能抵消缺失文件。
 
+`skippedHighlights` 仅统计 SonarJS 分析传感器内的 `DEBUG Skipping highlight with unsupported text type: TEXT_TYPE_UNSPECIFIED`。该消息表示跳过一处语法着色。传感器结束、切换传感器或进入 SCA 阶段时，豁免立即失效。其他日志级别或带有额外内容的跳过提示仍按异常处理。
+
+SonarJS 的 Node 进程可能在 Java 传感器结束后才输出完成汇总。同一次传感器执行中，汇总必须对应唯一的分析计划。只有计划数量与本轮语言匹配的 JS、TS、CSS、HTML 及 Node.js SAM 模板组件总数一致，才接受延迟到达的同总数终值。每个路径只计一次。中间只允许经过通用覆盖率导入、IaC 项目汇总和零覆盖率处理。出现新计划、其他传感器或 SCA 阶段时，未完成的计划会阻断验收。进入 SCA 后，若没有新的文件传感器或明确计划，后续文件汇总也会阻断验收。
+
+SAM 模板按 [SonarJS 14.6 的文件筛选逻辑](https://github.com/SonarSource/SonarJS/blob/b5adf957c1f021ed3ceb78f04be9c7b701a86945/sonar-plugin/sonar-javascript-plugin/src/main/java/org/sonar/plugins/javascript/JavaScriptFilePredicate.java#L53-L102) 核对。后缀由 `sonar.javascript.yaml.file.suffixes` 指定，默认 `.yml,.yaml`，显式空值禁用匹配。工具只在本轮已校验的快照中查找 `AWS::Serverless-2016-10-31` 和声明 Node.js 的 `Runtime:` 行，并排除含未受保护 Helm 指令的模板。普通 YAML 不计入 SonarJS，模板仍须通过原有范围和组件语言校验。报告不保存模板内容。
+
+SonarJS 的后缀设置不会注册组件语言。只为 SonarJS 配置自定义后缀时，不要求额外的 YAML 组件。若无法核实对应组件，仍接受传感器结束前的完整汇总，但不接受延迟汇总。内嵌 JS 和 CSS 分别按 `sonar.javascript.html.file.suffixes` 和 `sonar.javascript.css.additional.file.suffixes` 判断。两项都关闭后，独立 HTML 组件不计入 SonarJS。
+
+计算 SonarJS 计划数量时合并 `sonar.javascript.exclusions` 和 `sonar.typescript.exclusions`。两项均未设置时使用 SonarJS 14.6 默认排除规则。命中这些规则的模板和页面仍须接受 YAML 或 HTML 组件校验。零规则 JSON 回执不能替代内嵌输入的组件证据。
+
+模板解码优先检查字节序标记，再按 Scanner 的[字符集检测规则](https://github.com/SonarSource/sonarqube/blob/25.12.0.117093/sonar-scanner-engine/src/main/java/org/sonar/scanner/scan/filesystem/CharsetValidation.java#L49-L124)识别无标记 UTF-16，其他文件结合 UTF-8 特征和 `sonar.sourceEncoding` 解码。若无法确认编码，本轮仍采集报告，但不能据此确认 SonarJS 没有输入或接受延迟汇总。
+
+报告上传（`Analysis report uploaded`）和 Scanner 成功日志中先出现的一条决定分析证据的截止位置。此后不能补交文件进度、JSON 回执或文本与密钥传感器记录，高亮豁免也已失效。上传日志只保留事件名称，仍须单独确认 Scanner 成功。
+
 另报 `dependencyAnalysis`。只有 SCA 阶段明确记录跳过时为 `skipped`，其他情况为 `unknown`，均不能作为依赖安全检查通过的证据。
 
 退出码 0 表示本机分析完成、范围检查通过且快照匹配。2 表示源码漂移或扫描不完整，区分 `snapshotMatchesCurrent` 和 `scanComplete`，保留报告并执行 stop。1 表示环境、同步、覆盖率或分析失败。失败不能当成零问题，也不回退到旧线上结果来证明当前代码。

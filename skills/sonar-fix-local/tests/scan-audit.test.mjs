@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { auditScan, keepScannerLine, scannerLogFilter } from "../scripts/scan-audit.mjs";
+import { auditScan, keepScannerLine, scannerLogFilter, sonarJsSamPredicate } from "../scripts/scan-audit.mjs";
 import { parseProperties, scanScope } from "../scripts/properties.mjs";
 
 const success = "INFO EXECUTION SUCCESS";
@@ -534,6 +534,281 @@ test("同一传感器的中间进度可以推进到完整汇总，不接受回�
     assert.equal(check(...parts).complete, false, parts.join("\n"));
 });
 
+const jsAnalysis = "INFO  Sensor JavaScript/TypeScript/CSS analysis [javascript]";
+const jsDone = jsAnalysis + " (done) | time=170441ms";
+const jsPlan = "INFO 1 source file to be analyzed";
+const jsFinal = "INFO 1/1 source file has been analyzed";
+const notice = "09:32:37.693 DEBUG Skipping highlight with unsupported text type: TEXT_TYPE_UNSPECIFIED";
+const coverageReport = "INFO  Sensor Generic Coverage Report";
+const projectSensor = "INFO  Sensor IaC Project Sensor [iac]";
+const sca = "INFO ------------- Gather SCA dependencies on project";
+const upload = "09:32:39.120 INFO  Analysis report uploaded in 123ms";
+const submitted = "INFO ANALYSIS SUCCESSFUL";
+
+function singleJs(...events) {
+  return savedAudit(["app.ts"], [{ path: "app.ts", language: "ts" }],
+    [jsAnalysis, ...events, success].join("\n"));
+}
+
+const transform = "Transform: AWS::Serverless-2016-10-31";
+const sam = transform + "\nGlobals:\n  Function:\n    Runtime: nodejs22.x";
+
+test("SonarJS SAM 输入需同时包含 Transform、Node.js Runtime，且整份模板无未转义的 Helm 指令", () => {
+  const matches = sonarJsSamPredicate(scanScope(new Map(), []));
+  const check = text => matches("infra/template.yml", Buffer.from(text));
+  for (const text of [sam, "Runtime: 'nodejs20.x'\r\n" + transform, transform + '\nRuntime: "nodejs18.x"',
+    sam + "\n# {{ .Values.name }}", sam + '\nName: "{{ .Values.name }}"', sam + "\nName: '{{ .Values.name }}'",
+    sam + "\nName: {{MY_LABEL}}"])
+    assert.equal(check(text), true, text);
+  for (const text of [transform, "Runtime: nodejs22.x", sam.replace("nodejs22.x", "python3.12"),
+    sam.replace("Runtime:", "# Runtime:"), sam + "\nName: {{ .Values.name }}", "{{- if .Values.enabled }}\n" + sam])
+    assert.equal(check(text), false, text);
+});
+
+test("SonarJS 的 YAML 后缀、源码和测试范围、编码使用本轮配置，显式空值禁用匹配", () => {
+  const key = "sonar.javascript.yaml.file.suffixes";
+  const settings = [{ key, values: ["sam", ".YML"] }, { key: "sonar.sourceEncoding", value: "UTF-16LE" }];
+  const make = extra => sonarJsSamPredicate(scanScope(parseProperties(
+    "sonar.sources=src\nsonar.tests=test\nsonar.exclusions=src/generated/**\n" + extra), settings));
+  const content = Buffer.from(sam, "utf16le");
+  const matches = make("");
+  assert.equal(matches("src/template.SAM", content), true);
+  assert.equal(matches("test/template.yml", content), true);
+  assert.equal(matches("src/vendor/template.yml", content), false);
+  assert.equal(make("sonar.typescript.exclusions=")("src/vendor/template.yml", content), true);
+  assert.equal(make("sonar.javascript.exclusions=**/template.yml")("src/template.yml", content), false);
+  for (const file of ["src/template.yaml", "src/generated/skip.yml", "other/template.yml", "src/file.notyml"])
+    assert.equal(matches(file, content), false, file);
+  assert.equal(make(key + "=")("src/template.yml", content), false);
+  assert.equal(make(key + "=.yaml\nsonar.sourceEncoding=UTF-8")("src/template.yaml", Buffer.from(sam)), true);
+  assert.equal(make("sonar.sourceEncoding=ISO8859_1")("src/template.yml", Buffer.from(sam, "latin1")), true);
+  assert.equal(make("sonar.sourceEncoding=ISO_8859_1")("src/template.yml", Buffer.from("\ufeff" + sam, "utf16le")), true);
+  assert.equal(matches("src/template.yml", Buffer.from([0xff, 0xfe, 0, 0])), null);
+  // Scanner 的 4192 字节探测窗口可以落在 UTF-8 多字节字符内部。
+  for (const prefix of [sam + "\n# ", sam + "\n# café\n# "]) {
+    const split = Buffer.from(prefix + "x".repeat(4191 - Buffer.byteLength(prefix)) + "中\n");
+    assert.equal(make("sonar.sourceEncoding=GB18030")("src/template.yml", split), true);
+  }
+  const latin1 = Buffer.from("name: Â£\n# café", "latin1");
+  assert.equal(make("sonar.sourceEncoding=ISO8859_1")("src/ordinary.yml", latin1), false);
+});
+
+test("SonarJS 排除规则改变内嵌输入计数，仍须核验 YAML 和 HTML 组件", () => {
+  const rows = [{ path: "app.ts", language: "ts" }, { path: "infra/template.yml", language: "yaml" },
+    { path: "infra/index.html", language: "web" }];
+  const run = (properties, components = rows, n = 1) => auditScan(rows.map(r => [r.path]), properties, [], components,
+    [jsAnalysis, "INFO " + n + " source files to be analyzed", jsDone,
+      "INFO " + n + "/" + n + " source files have been analyzed", success].join("\n"), [], "fixture",
+    { files: new Set(["infra/template.yml"]) });
+  for (const properties of ["sonar.javascript.exclusions=infra/**",
+    "sonar.javascript.exclusions=**/template.yml\nsonar.typescript.exclusions=**/index.html"]) {
+    const result = run(properties);
+    assert.equal(result.complete, true);
+    assert.deepEqual(result.expected, rows.map(r => r.path));
+    assert.equal(run(properties, rows, 3).complete, false);
+    assert.deepEqual(run(properties, rows.slice(0, 1)).missing.map(m => m.file), ["infra/template.yml", "infra/index.html"]);
+  }
+});
+
+test("仅有零规则 JSON 回执时，不能据此核实内嵌输入的延迟汇总", () => {
+  const run = (properties, ...events) => savedAudit(["app.ts", jsonFile], [{ path: "app.ts", language: "ts" }],
+    records.replace(success, [jsAnalysis, jsPlan, ...events, success].join("\n")), properties);
+  const embedded = "sonar.javascript.html.file.suffixes=.json";
+  assert.equal(run("", jsDone, jsFinal).complete, true);
+  assert.equal(run(embedded, jsFinal, jsDone).complete, true);
+  const late = run(embedded, jsDone, jsFinal);
+  assert.equal(late.indexedJson.length, 1);
+  assert.equal(late.complete, false);
+});
+
+test("SAM 组件只计一次，不能放行错误计划、漏扫、语言错配、跳过或跨阶段的终值", () => {
+  const file = "template.yml";
+  const rows = [{ path: file, language: "yaml" }];
+  const files = [[file]];
+  const run = (events, components = rows, properties = "") => {
+    const save = scannerLogFilter(files, scanScope(parseProperties(properties), []), "fixture");
+    const log = [...events, success].map(line => save(line + "\n")).join("");
+    return auditScan(files, properties, [], components, log, [], "fixture", { files: new Set([file]) });
+  };
+  const late = [jsAnalysis, jsPlan, jsDone, coverageReport, jsFinal];
+  assert.equal(run(late).complete, true);
+  assert.equal(run([...late, jsPlan, jsFinal]).complete, false);
+  assert.equal(run([...late, projectSensor, jsPlan, jsFinal]).complete, false);
+  assert.equal(run([...late, "INFO Sensor YAML Sensor [yaml]", jsPlan, jsFinal]).complete, true);
+  assert.equal(run([jsAnalysis, jsPlan, jsFinal, jsDone]).complete, true);
+  assert.equal(run([jsAnalysis, jsPlan, jsDone, sca, jsFinal]).complete, false);
+  assert.equal(run([jsAnalysis, jsPlan, jsDone, upload, jsFinal]).complete, false);
+  assert.equal(run([jsAnalysis, "INFO 2 source files to be analyzed", jsDone,
+    "INFO 2/2 source files have been analyzed"]).complete, false);
+  assert.equal(run(["DEBUG 'JavaScript/TypeScript/CSS analysis'" + unrelated]).complete, false);
+  for (const components of [[], [{ path: file, language: "ts" }]]) {
+    const result = run(late, components);
+    assert.equal(result.missing[0].file, file);
+    assert.ok(result.failed.some(item => item.reason === "传感器缺少完整的文件分析汇总"));
+  }
+  assert.equal(run(late, [{ path: file, language: "js" }], "sonar.javascript.file.suffixes=.yml").complete, true);
+});
+
+test("嵌入式 JS 或 CSS 的后缀独立决定 HTML 是否计入 SonarJS 延迟汇总", () => {
+  const rows = [{ path: "app.ts", language: "ts" }, { path: "page.html", language: "web" }];
+  const run = (html, css, count) => savedAudit(rows.map(row => row.path), rows, [
+    jsAnalysis, "INFO " + count + " source files to be analyzed", jsDone,
+    "INFO " + count + "/" + count + " source files have been analyzed", success,
+  ].join("\n"), "sonar.javascript.html.file.suffixes=" + html + "\nsonar.javascript.css.additional.file.suffixes=" + css);
+  for (const [html, css] of [["", ""], ["html", ""], ["", ".HTML"], [".html", ".html"]]) {
+    const embedded = Boolean(html || css);
+    assert.equal(run(html, css, 1).complete, !embedded);
+    assert.equal(run(html, css, 2).complete, embedded);
+  }
+});
+
+test("SonarJS 仅跳过未指定类型的高亮标记，保留原始计数和真实诊断", () => {
+  const files = [["app.ts"]];
+  const run = (messages, start = jsAnalysis) => {
+    const save = scannerLogFilter(files, scanScope(new Map(), []), "fixture");
+    const log = [start, ...messages, jsPlan, jsFinal, jsDone, success].map(line => save(line + "\n")).join("");
+    assert.doesNotMatch(log, /PRIVATE/);
+    return auditScan(files, "", [], [{ path: "app.ts", language: "ts" }], log);
+  };
+  const result = run([notice, notice]);
+  assert.equal(result.skippedHighlights, 2);
+  assert.equal(result.complete, true);
+  assert.equal(run([notice], "INFO Sensor JavaScript/TypeScript Coverage [javascript]").complete, false);
+  assert.equal(run([jsDone, notice]).complete, false);
+  for (const line of [notice.replace("DEBUG", "WARN"), notice.replace("UNSPECIFIED", "UNKNOWN"),
+    notice + " PRIVATE", notice + " ERROR", "DEBUG Skipping analysis result for unknown file path: PRIVATE",
+    "WARN File app.ts was skipped", "WARN file or sensor skipped"])
+    assert.equal(run([notice, line]).complete, false, line);
+});
+
+test("SonarJS 汇总可晚于传感器结束，须与唯一的计划和本轮语言组件数一致", () => {
+  const rows = [{ path: "app.ts", language: "ts" }, { path: "style.css", language: "css" },
+    { path: "page.html", language: "web" }, { path: "other.yml", language: "yaml" }];
+  const plan = "INFO  3 source files to be analyzed";
+  const final = "INFO  3/3 source files have been analyzed";
+  const between = [coverageReport, coverageReport + " (done) | time=4ms", projectSensor];
+  const projectDone = projectSensor + " (done) | time=18ms";
+  const auditJs = (...lines) => savedAudit(rows.map(r => r.path), rows, [jsAnalysis, ...lines, success].join("\n"));
+  const run = (...lines) => auditJs(plan, ...lines);
+  assert.equal(run(jsDone, ...between, final, projectDone).complete, true);
+  assert.equal(run(jsDone, ...between, projectDone, "INFO Sensor Zero Coverage Sensor",
+    final, "INFO Sensor Zero Coverage Sensor (done)").complete, true);
+  assert.equal(run(jsDone, final).complete, true);
+  assert.equal(run(final, jsDone).complete, true);
+  assert.equal(auditJs(final.replace("3/3", "2/3"), jsDone, final).complete, false);
+  for (const lines of [
+    [jsDone, ...between], [jsDone, ...between, final.replace("3/3", "2/3")],
+    [jsDone, ...between, final.replace("3/3", "2/2")], [jsDone, ...between, plan, final],
+    [jsDone, ...between, final, final], [jsDone, ...between, success, final],
+    [jsDone, ...between, final.replace("3/3", "2/3"), final],
+    [jsDone, ...between, "INFO Sensor IaC Docker Sensor [iac]", final],
+    [jsDone, "INFO Sensor New Sensor [iac]", final], [jsDone, jsAnalysis, final],
+    [jsDone, sca, final],
+    [...between, final], [jsDone, ...between, "WARN File app.ts was skipped", final],
+  ]) assert.equal(run(...lines).complete, false, lines.join("\n"));
+  const smaller = rows.slice(0, 2);
+  assert.equal(savedAudit(smaller.map(r => r.path), smaller,
+    [jsAnalysis, plan, jsDone, ...between, final, success].join("\n")).complete, false);
+});
+
+test("报告上传即截止文件分析证据，上传本身不能替代 Scanner 成功", () => {
+  const save = scannerLogFilter([], scanScope(new Map(), []), "fixture");
+  assert.equal(save(upload + " PRIVATE\n"), "INFO Analysis report uploaded\n");
+  assert.equal(singleJs(jsPlan, jsDone, jsFinal, upload, submitted).complete, true);
+  for (const boundary of [upload, "INFO: Analysis report uploaded in 1ms"]) {
+    assert.equal(singleJs(jsPlan, jsDone, boundary, jsFinal, submitted).complete, false, boundary);
+    assert.equal(singleJs(jsPlan, jsFinal, jsDone, boundary, jsPlan, jsFinal).complete, false, boundary);
+  }
+  const noSuccess = savedAudit([jsonFile], [], records.replace(success, upload));
+  assert.ok(noSuccess.failed.some(row => row.reason.includes("缺少本轮 Scanner 成功日志")));
+  assert.equal(noSuccess.complete, false);
+  assert.deepEqual(noSuccess.indexedJson, []);
+  assert.equal(savedAudit([jsonFile], [], records.replace(success, upload + "\n" + success)).complete, true);
+  assert.equal(savedAudit([jsonFile], [], records.replace(metadata, upload + "\n" + metadata)).complete, false);
+  assert.equal(savedAudit([jsonFile], [], records.replace(done, upload + "\n" + done)).complete, false);
+});
+
+test("复合上传行同时保留截止点和诊断，过滤后不能补交进度或 JSON 回执", () => {
+  const save = scannerLogFilter([], scanScope(new Map(), []), "fixture");
+  const mixed = upload + " ERROR PRIVATE";
+  assert.equal(save(mixed + "\n"), "INFO Analysis report uploaded\nERROR\n");
+  const result = singleJs(jsPlan, mixed, notice, jsFinal);
+  assert.equal(result.skippedHighlights, 0);
+  const reasons = result.failed.map(row => row.reason);
+  assert.ok(reasons.includes("ERROR"));
+  assert.ok(reasons.includes("文件分析进度矛盾"));
+  assert.deepEqual(savedAudit([jsonFile], [], records.replace(metadata, mixed + "\n" + metadata)).indexedJson, []);
+});
+
+test("日志截断时同时报告缺失的成功日志和未完成的 SonarJS 计划", () => {
+  const events = [jsAnalysis, jsPlan, jsDone];
+  for (const tail of ["", "\n", "\n" + coverageReport]) {
+    const result = savedAudit(["app.ts"], [{ path: "app.ts", language: "ts" }], events.join("\n") + tail);
+    assert.deepEqual(result.failed.map(row => row.reason), ["缺少本轮 Scanner 成功日志", "传感器缺少完整的文件分析汇总"]);
+  }
+});
+
+test("SonarJS 延迟汇总只统计语言匹配的预期组件，错配仍单独报缺失", () => {
+  const rows = [{ path: "app.ts", language: "ts" }, { path: "a.yml", language: "ts" }];
+  const run = (plan, final) => savedAudit(rows.map(row => row.path), rows,
+    [jsAnalysis, plan, jsDone, final, success].join("\n"));
+  const one = run(jsPlan, jsFinal);
+  assert.equal(one.complete, false);
+  assert.deepEqual(one.missing.map(item => item.file), ["a.yml"]);
+  assert.deepEqual(one.failed, []);
+  const two = run("INFO 2 source files to be analyzed", "INFO 2/2 source files have been analyzed");
+  assert.deepEqual(two.missing, one.missing);
+  assert.ok(two.failed.some(row => row.reason === "传感器缺少完整的文件分析汇总"));
+});
+
+test("缺少成功日志仍按实际上传位置判断 YAML 和 SonarJS 诊断", () => {
+  const rows = [{ path: "a.yml", language: "yaml" }, { path: "app.ts", language: "ts" }];
+  const run = (...events) => savedAudit(rows.map(r => r.path), rows, [
+    "INFO Sensor YAML Sensor [yaml]", "DEBUG Parsing error rule key found: null",
+    "INFO Sensor YAML Sensor [yaml] (done)", jsAnalysis, jsPlan, notice, jsFinal, ...events,
+  ].join("\n"));
+  for (const result of [run(jsDone, upload), run(jsDone)]) {
+    assert.equal(result.complete, false);
+    assert.deepEqual(result.failed.map(row => row.reason), ["缺少本轮 Scanner 成功日志"]);
+    assert.equal(result.skippedHighlights, 1);
+  }
+  const after = run(upload, notice);
+  assert.equal(after.skippedHighlights, 1);
+  assert.ok(after.failed.some(row => /skipping/i.test(row.reason)));
+});
+
+test("进入 SCA 后拒绝无归属的重复或矛盾汇总，保留依赖分析状态", () => {
+  const run = (...events) => singleJs(jsPlan, jsDone, jsFinal, sca, "INFO Dependency analysis skipped", ...events);
+  const clean = run();
+  assert.equal(clean.complete, true);
+  assert.equal(clean.dependencyAnalysis, "skipped");
+  for (const final of ["INFO 2/2 source files have been analyzed", jsFinal])
+    assert.equal(run(final).complete, false, final);
+  assert.equal(singleJs(jsPlan, jsDone, jsFinal, sca, jsFinal).complete, false);
+  for (const sensor of ["INFO Sensor Another [other]", "INFO Sensor IaC Docker Sensor [iac]"])
+    assert.equal(run(sensor, sensor + " (done) | time=7ms", jsFinal).complete, false, sensor);
+  assert.equal(run("INFO Sensor Another [other]", jsPlan, jsFinal).complete, true);
+  assert.equal(run("INFO Sensor Another [other]", jsFinal).complete, true);
+});
+
+test("缺少 SonarJS 结束行时，高亮豁免也不能跨过 SCA、上传或成功记录", () => {
+  for (const boundary of [sca, upload, submitted, success]) {
+    const result = singleJs(jsPlan, jsFinal, boundary, notice);
+    assert.equal(result.skippedHighlights, 0, boundary);
+    assert.equal(result.complete, false, boundary);
+  }
+  assert.equal(singleJs(jsPlan, jsDone, coverageReport, notice, jsFinal).complete, false);
+  assert.equal(singleJs(jsPlan, jsFinal, jsDone, upload, jsAnalysis, notice).complete, false);
+});
+
+test("同一 SonarJS 传感器的计划不能重开，缺少计划不能凭汇总补齐", () => {
+  for (const events of [
+    [jsPlan, jsFinal, jsPlan, jsDone, jsFinal], [jsPlan, jsFinal, jsPlan, jsFinal, jsDone],
+    [jsDone, jsFinal], [jsDone, coverageReport, jsFinal], [jsFinal, jsDone],
+  ]) assert.equal(singleJs(...events).complete, false, events.join("\n"));
+  assert.equal(singleJs(jsPlan, jsFinal, jsDone, jsAnalysis, jsPlan, jsDone, jsFinal).complete, true);
+});
+
 test("文本与密钥允许同一计划内递增的进度，不能跨越终值或回退", () => {
   const progress = summary.replace("2/2", "1/2");
   const check = (...lines) => savedAudit([jsonFile], [], records.replace(summary, lines.join("\n")));
@@ -544,7 +819,6 @@ test("文本与密钥允许同一计划内递增的进度，不能跨越终值�
 });
 
 test("归档回执不能丢失 DEBUG 进度冲突、无语言索引或接受报告提交以后的证据", () => {
-  const submitted = "INFO ANALYSIS SUCCESSFUL";
   const bad = [
     records.replace(done, summary.replace("INFO  2/2", "DEBUG 1/2") + "\n" + done),
     records.replace(metadata, submitted + "\n" + metadata),

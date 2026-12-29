@@ -4,9 +4,9 @@ import os from "node:os";
 import crypto from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { auditScan } from "./scan-audit.mjs";
+import { auditScan, sonarJsSamPredicate } from "./scan-audit.mjs";
 import { loadCredentials, pages } from "./diagnose.mjs";
-import { parseProperties, scannerSettings, SCANNER_ONLY_SETTINGS } from "./properties.mjs";
+import { parseProperties, scannerSettings, scanScope, SCANNER_ONLY_SETTINGS } from "./properties.mjs";
 import { projectIdentity, projectKey, captureRunLease, acquireRunScanLock } from "./lock.mjs";
 import { runChild, interruptionError, throwIfAborted, timeoutSignal } from "./process.mjs";
 import { read, save } from "./state.mjs";
@@ -148,15 +148,15 @@ export function fingerprint(root, names = snapshotFiles(root)) {
   const files = names.map(name => [name, hash(fs.readFileSync(snapshotSourceFile(canonicalRoot, name)))]);
   return { files, sourceFingerprint: hash(JSON.stringify(files)) };
 }
-export function checkSnapshot(run) {
+export function checkSnapshot(run, onVerifiedFile) {
   const binding = readRunTarget(run);
-  verifyScannerSource(run, binding.manifest);
+  verifyScannerSource(run, binding.manifest, onVerifiedFile);
   return snapshotMatches(binding);
 }
 function snapshotMatches({ target, manifest }) {
   return fingerprint(target.projectRoot).sourceFingerprint === manifest.sourceFingerprint;
 }
-function verifyScannerSource(run, manifest) {
+function verifyScannerSource(run, manifest, onVerifiedFile) {
   const source = path.join(run, "source");
   if (!fs.lstatSync(source, { throwIfNoEntry: false })?.isDirectory())
     throw Error(`Scanner 源码快照无效：预期 ${source} 为实际目录`);
@@ -177,8 +177,10 @@ function verifyScannerSource(run, manifest) {
       if (name === "coverage/lcov.info" && !remaining.has(name)) continue;
       if (!remaining.has(name))
         throw Error(`Scanner 源码快照包含清单外文件：${name}`);
-      if (hash(fs.readFileSync(path.join(source, name))) !== remaining.get(name))
+      const bytes = fs.readFileSync(path.join(source, name));
+      if (hash(bytes) !== remaining.get(name))
         throw Error(`Scanner 源码快照与清单哈希不符：${name}`);
+      onVerifiedFile?.(name, bytes);
       remaining.delete(name);
     }
   }
@@ -644,16 +646,24 @@ export async function collectLocal(run, { fetcher = fetch, signal, branch, head 
     throw Error("采集期间本机分析变化");
   const log = fs.readFileSync(path.join(run, "scanner.log"));
   if (hash(log) !== receipt.scannerLogHash) throw Error("扫描日志与本次分析不匹配");
-  const snapshotMatchesCurrent = checkSnapshot(run);
+  const properties = fs.readFileSync(snapshotSourceFile(fs.realpathSync(run), "source/sonar-project.properties"), "utf8");
+  const settings = read(path.join(run, "config/settings.json")).settings;
+  const isSam = sonarJsSamPredicate(scanScope(parseProperties(properties), settings));
+  const sam = { files: new Set(), unknown: false };
+  // 用校验哈希的同一份字节判定模板，不从可能已经变化的工作区读取内容。
+  const snapshotMatchesCurrent = checkSnapshot(run, (name, bytes) => {
+    const match = isSam(name, bytes);
+    if (match === null) sam.unknown = true;
+    else if (match) sam.files.add(name);
+  });
   const result = {
     ...target,
     analysisId,
     project: state.project,
     sourceFingerprint: manifest.sourceFingerprint,
     scanAudit: auditScan(
-      manifest.files, fs.readFileSync(path.join(run, "source/sonar-project.properties"), "utf8"),
-      read(path.join(run, "config/settings.json")).settings, components,
-      log.toString("utf8"), read(path.join(run, "config-parity.json")).profiles, state.id,
+      manifest.files, properties, settings, components, log.toString("utf8"),
+      read(path.join(run, "config-parity.json")).profiles, state.id, sam,
     ),
     snapshotMatchesCurrent,
     newCodeGateEvaluated: false,
