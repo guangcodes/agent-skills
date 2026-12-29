@@ -1,3 +1,5 @@
+import path from "node:path";
+
 const whitespace = /[ \t\f]/;
 
 // Scanner 的多值配置按 RFC 4180 解析，不能把单个值中的逗号当作分隔符。
@@ -65,10 +67,124 @@ export function parseProperties(text, { allowContinuations = false } = {}) {
   return properties;
 }
 
+// Sonar path patterns only use *, ** and ?. Match dotfiles too.
+export function pattern(value) {
+  const source = value.replace(/^\.\//, "").replace(/[.+^$(){}|[\]\\]/g, "\\$&")
+    .replace(/\*\*\/|\*\*|\*|\?/g, token =>
+      ({ "**/": "(?:.*/)?", "**": ".*", "*": "[^/]*", "?": "[^/]" })[token]);
+  return new RegExp("^" + source + "$");
+}
+
+function csv(text) {
+  const fields = [];
+  let field = "", quoted = false;
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === '"') {
+      if (quoted && text[i + 1] === '"') { field += '"'; i++; }
+      else quoted = !quoted;
+    } else if (!quoted && text[i] === ",") {
+      fields.push(field.trim());
+      field = "";
+    } else field += text[i];
+  }
+  if (quoted) throw Error("Sonar 范围配置引号未闭合");
+  return [...fields, field.trim()].filter(Boolean);
+}
+
+export const matches = (patterns, file) => patterns.some(p => p.test(file));
+const within = (root, file) => root === "." || file === root || file.startsWith(root + "/");
+const safeRoot = root => !root.startsWith("/") && !/[\\*?\r\n]/.test(root) && root.trim() === root;
+
+// Scanner 参数与事后核验必须使用同一份原始范围，不能用展开后的目录反推预期文件。
+export function scanScope(local, settings) {
+  function values(key, fallback = "") {
+    const name = "sonar." + key;
+    const online = settings.find(s => s.key === name);
+    if (local.has(name) && !key.startsWith("global.")) return csv(local.get(name));
+    return online?.values ?? csv(online?.value ?? fallback);
+  }
+  const testIncludes = values("test.inclusions").map(pattern);
+  function scope(roots, prefix, include, extra = []) {
+    const dirs = roots.map(root => path.posix.normalize(root).replace(/(.+)\/$/, "$1"));
+    if (dirs.some(d => !safeRoot(d) || d === ".." || d.startsWith("../")))
+      throw Error("无法核验扫描路径");
+    const exclude = [...values("global." + prefix + "exclusions"),
+                     ...values(prefix + "exclusions")].map(pattern).concat(extra);
+    const contains = file => dirs.some(d => within(d, file))
+      && (!include.length || matches(include, file)) && !matches(exclude, file);
+    return { roots: dirs, contains };
+  }
+  const test = scope(values("tests"), "test.", testIncludes);
+  // Scanner 只在源码、测试入口均未配置时默认从根目录扫描源码。
+  const source = scope(values("sources", test.roots.length ? "" : "."), "", values("inclusions").map(pattern), testIncludes);
+  const suffixes = (key, defaults) => values(key + ".file.suffixes", defaults)
+    .map(s => s.startsWith(".") ? s : "." + s);
+  return { source, test, values, suffixes };
+}
+
+// Scanner 在遍历目录时记录隐藏标记，源码与测试共享标记。两侧都需要
+// 避开通往隐藏 YAML 的目录入口，保留其他子树和原有的包含/排除规则。
+function expandHiddenYaml({ source, test, suffixes, values }, files, result) {
+  const yaml = suffixes("yaml", ".yaml,.yml");
+  const split = new Set();
+  for (const [file] of files) {
+    if (!/(?:^|\/)\./.test(file) || !yaml.some(s => file.toLowerCase().endsWith(s.toLowerCase()))
+        || !(source.contains(file) || test.contains(file))) continue;
+    for (let dir = path.posix.dirname(file); !split.has(dir); dir = path.posix.dirname(dir))
+      split.add(dir);
+  }
+  if (!split.size) return;
+  for (const [key, { roots, contains }] of [["sonar.sources", source], ["sonar.tests", test]]) {
+    if (!roots.some(root => split.has(root))) continue;
+    if (values("scanner.excludeHiddenFiles").some(v => v.toLowerCase() === "true"))
+      throw Error("显式排除隐藏文件，无法安全展开 YAML 扫描范围");
+    // 即使本侧过滤后零命中，也不能留下会重新标记隐藏文件的目录。
+    // 此时等价拆分物理入口，仍由 Scanner 按原配置过滤。
+    const hasInputs = files.some(([file]) => contains(file));
+    const paths = new Set();
+    for (const root of roots) {
+      // 清单外入口可能是有效挂载或空目录。原样传递，由 Scanner 校验是否存在。
+      if (roots.some(other => other !== root && within(other, root))
+          && files.some(([file]) => within(root, file))) continue;
+      if (!split.has(root)) {
+        paths.add(root);
+        continue;
+      }
+      for (const [file] of files) {
+        if (!within(root, file) || (hasInputs && !contains(file))) continue;
+        if (source.contains(file) && test.contains(file)) throw Error("源码与测试范围重叠，可能重复索引：" + file);
+        let entry = file;
+        while (!split.has(path.posix.dirname(entry))) entry = path.posix.dirname(entry);
+        if (!safeRoot(entry)) throw Error("无法安全展开隐藏 YAML 的扫描路径");
+        paths.add(entry);
+      }
+    }
+    const expanded = serializeCsvValues([...paths]);
+    // 避免在宿主或容器中触发 E2BIG，绝不截断文件清单。
+    if (Buffer.byteLength(`-D${key}=${expanded}`) >= 128 * 1024)
+      throw Error(`${key} 展开后的 Scanner 参数过长，无法安全传入完整范围`);
+    if (expanded) result[key] = expanded;
+  }
+}
+
+export function zeroRuleJson(profiles = []) {
+  const json = profiles.filter(p => p.language === "json");
+  return json.length === 1 && json[0].rules === 0 && json[0].match === true;
+}
+
 // 此隐藏参数仅由 Scanner 消费，不能通过服务端项目设置 API 写入。
 export const SCANNER_ONLY_SETTINGS = new Set(["sonar.filesize.limit"]);
-export function scannerSettings(settings, properties = new Map()) {
+export function scannerSettings(settings, properties = new Map(), files = [], profiles = []) {
   const result = {};
+  if (files.length) {
+    const scope = scanScope(properties, settings);
+    const { source, test, suffixes } = scope;
+    const json = suffixes("json", ".json");
+    if (zeroRuleJson(profiles) && files.some(([file]) => (source.contains(file) || test.contains(file))
+        && json.some(s => file.toLowerCase().endsWith(s.toLowerCase()))))
+      result["sonar.log.level"] = "DEBUG";
+    expandHiddenYaml(scope, files, result);
+  }
   for (const key of SCANNER_ONLY_SETTINGS) {
     const setting = settings.find((item) => item.key === key);
     const value = properties.has(key) ? properties.get(key) : setting?.value;

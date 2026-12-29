@@ -215,6 +215,8 @@ if (args[0] === 'context') {
     }, 10);
     return;
   }
+  if (mode === 'scan-success' && process.env.FAKE_LINES)
+    for (const line of JSON.parse(process.env.FAKE_LINES)) console.log(line);
   if (['scan-success', 'partial', 'rewrite', 'rename', 'replace'].includes(mode)) {
     const log = path.join(run, 'scanner.log');
     if (mode === 'rename') {
@@ -274,6 +276,7 @@ test("Scanner 内存默认值和单次覆盖仅作用于扫描容器", (t) => {
   const defaultArgs = JSON.parse(fs.readFileSync(path.join(defaults.run, "scanner-args.json")));
   assert.equal(defaultArgs[defaultArgs.indexOf("--memory") + 1], "4096m");
   assert.ok(defaultArgs.includes("-Dsonar.javascript.node.maxspace=2560"));
+  assert.ok(defaultArgs.includes("--log-driver=none"));
 
   const custom = fixture(t);
   custom.execute("scan", "capture", {
@@ -1263,4 +1266,54 @@ test("Scanner 成功后轮询并保存当前结果，stop 才释放资源和锁"
   assert.equal(f.credentials().length, 0);
   assert.ok(fs.existsSync(path.join(f.run, "result.json")));
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.run, "scanner-memory.json"))), memory);
+});
+
+test("Scanner 只持久化必要证据，敏感诊断仍阻断本轮结果，日志摘要对应落盘内容", (t) => {
+  const f = fixture(t);
+  save(path.join(f.run, "credentials.json"), { origin: "http://127.0.0.1:19090", token: "test-token" });
+  const fakeApi = path.join(f.base, "fake-api.cjs");
+  fs.writeFileSync(fakeApi, `globalThis.fetch = async url => Response.json((${JSON.stringify(successfulAnalysisResponses)})[url.pathname]);`);
+  const scan = (...lines) => f.execute("scan", "scan-success", {
+    NODE_OPTIONS: `--require "${fakeApi}"`, FAKE_LINES: JSON.stringify(lines),
+  });
+  const skipped = "DEBUG 'business.ts' skipped because of missing configuration requirements.";
+  const result = scan("DEBUG sonar.token=PRIVATE-failed", "- sonar.password: PRIVATE",
+    "DEBUG 'business.ts' generated metadata with charset 'UTF-8'", "INFO Authorization: Bearer PRIVATE",
+    "DEBUG 'PRIVATE' indexed with language 'json'", "DEBUG Telemetry saved: {counter.failed=0}", skipped,
+    "DEBUG Unable to parse file business.ts with credential PRIVATE", "WARN File business.ts was skipped: PRIVATE");
+  assert.equal(result.status, 2, result.stderr);
+  const log = fs.readFileSync(path.join(f.run, "scanner.log"), "utf8");
+  assert.doesNotMatch(log, /PRIVATE|Telemetry|generated metadata|sonar.token|password|Authorization/);
+  assert.ok(log.includes(skipped));
+  const report = read(path.join(f.run, "result.json"));
+  assert.deepEqual(report.scanAudit.failed.map(item => item.file), Array(3).fill("business.ts"));
+  assert.equal(read(path.join(f.run, "analysis-success.json")).scannerLogHash,
+    crypto.createHash("sha256").update(log).digest("hex"));
+  const unknown = scan("DEBUG 'New Sensor' skipped because there is no related file in current project");
+  assert.equal(unknown.status, 2, unknown.stderr);
+  const idle = scan("DEBUG 'YAML Sensor' skipped because there is no related file in current project",
+    "DEBUG Exception caught during execution of command '[/usr/bin/git, config, --system, --show-origin, --list, -z]' in '/usr/bin', return code '128', error message 'fatal: unable to read config file '/etc/gitconfig': No such file or directory",
+    "DEBUG Analysis of unchanged files will not be skipped (current analysis requires all files to be analyzed)",
+    "DEBUG Build system auto-configuration was skipped: Disabled by default; set property 'sonar.scanner.autoconfig.enabled' to true to enable it");
+  assert.equal(idle.status, 0, idle.stderr);
+});
+
+test("宿主环境与参数合计触发 E2BIG 时明确报告，保留失败清理", async t => {
+  const f = fixture(t);
+  const lock = await lockFixture(t, f);
+  const hook = path.join(f.base, "simulate-arg-limit.cjs");
+  fs.writeFileSync(hook, `
+    const cp = require("node:child_process"), spawn = cp.spawn;
+    cp.spawn = (cmd, args, options) => {
+      if (cmd === "docker" && args.includes("--log-driver=none"))
+        throw Object.assign(Error("spawn E2BIG"), { code: "E2BIG" });
+      return spawn(cmd, args, options);
+    };
+    require("node:module").syncBuiltinESMExports();
+  `);
+  const result = f.execute("scan", "capture", { NODE_OPTIONS: `--require "${hook}"` });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /Scanner.*参数.*环境.*E2BIG/);
+  assert.equal(f.credentials().length, 0);
+  assert.equal(fs.existsSync(lock.lockDir), false);
 });

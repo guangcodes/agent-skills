@@ -653,7 +653,7 @@ export async function collectLocal(run, { fetcher = fetch, signal, branch, head 
     scanAudit: auditScan(
       manifest.files, fs.readFileSync(path.join(run, "source/sonar-project.properties"), "utf8"),
       read(path.join(run, "config/settings.json")).settings, components,
-      log.toString("utf8"),
+      log.toString("utf8"), read(path.join(run, "config-parity.json")).profiles, state.id,
     ),
     snapshotMatchesCurrent,
     newCodeGateEvaluated: false,
@@ -881,6 +881,7 @@ if (
           hotspots: r.hotspots.length,
           snapshotMatchesCurrent: r.snapshotMatchesCurrent,
           scanComplete: r.scanAudit.complete,
+          dependencyAnalysis: r.scanAudit.dependencyAnalysis,
           newCodeGateEvaluated: false,
         }),
       );

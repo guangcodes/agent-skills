@@ -1,29 +1,5 @@
 import path from "node:path";
-import { parseProperties } from "./properties.mjs";
-
-// Sonar path patterns only use *, ** and ?. Match dotfiles too.
-function pattern(value) {
-  const source = value.replace(/^\.\//, "").replace(/[.+^$(){}|[\]\\]/g, "\\$&")
-    .replace(/\*\*\/|\*\*|\*|\?/g, token =>
-      ({ "**/": "(?:.*/)?", "**": ".*", "*": "[^/]*", "?": "[^/]" })[token]);
-  return new RegExp("^" + source + "$");
-}
-
-function csv(text) {
-  const fields = [];
-  let field = "", quoted = false;
-  for (let i = 0; i < text.length; i++) {
-    if (text[i] === '"') {
-      if (quoted && text[i + 1] === '"') { field += '"'; i++; }
-      else quoted = !quoted;
-    } else if (!quoted && text[i] === ",") {
-      fields.push(field.trim());
-      field = "";
-    } else field += text[i];
-  }
-  if (quoted) throw Error("Sonar 范围配置引号未闭合");
-  return [...fields, field.trim()].filter(Boolean);
-}
+import { matches, parseProperties, pattern, scanScope, zeroRuleJson } from "./properties.mjs";
 
 // Recognize complete path operands, not arbitrary words that happen to be
 // filenames. Keep the subject separate from the reason and any context paths.
@@ -69,27 +45,216 @@ function logPaths(line, names, hasLanguage) {
   return { message: masked.replace(/\b0 files? (?:(?:was|were) )?skipped\b/gi, ""), paths };
 }
 
-export function auditScan(files, properties, settings, components, log) {
-  const local = parseProperties(properties);
-  function values(key, fallback = "") {
-    const name = "sonar." + key;
-    const online = settings.find(s => s.key === name);
-    if (local.has(name) && !key.startsWith("global.")) return csv(local.get(name));
-    return online?.values ?? csv(online?.value ?? fallback);
+const normalized = line => line.replace(/^\s*(?:\d\d:\d\d:\d\d(?:[.,]\d+)?\s+)?/, "").trimEnd();
+const sensorSkip = /^DEBUG:?\s+'(.+)' skipped because (there is no related file in current project|of missing configuration requirements\.)$/;
+const noInput = new Map([
+  ["YAML Sensor", ["yaml"]], ["HTML", ["web"]],
+  ["JavaScript/TypeScript/CSS analysis", ["js", "ts", "css", "web"]],
+  ["IaC Docker Sensor", ["docker"]], ["IaC Terraform Sensor", ["terraform"]],
+  ["IaC TFLint report Sensor", ["terraform"]], ["Java CPD Block Indexer", ["java"]],
+]);
+const optionalSettings = new Map([
+  ["Import external issues report", ["externalIssuesReportPaths"]],
+  ["Import external issues report for module", ["externalIssuesReportPaths"]],
+  ["Import external issues report from SARIF file.", ["sarifReportPaths"]],
+  ["Import of TSLint issues", ["typescript.tslint.reportPaths"]],
+  ["Import of stylelint issues", ["css.stylelint.reportPaths"]],
+  ["JavaScript/TypeScript module configuration", ["typescript.tsconfigPaths", "typescript.tsconfigPath", "eslint.reportPaths"]],
+]);
+
+// 仅识别固定的非分析操作。带额外错误的行和任何文件/传感器跳过都交给审计。
+const noise = new Set([
+  "DEBUG Analysis of unchanged files will not be skipped (current analysis requires all files to be analyzed)",
+  "DEBUG Build system auto-configuration was skipped: Disabled by default; set property 'sonar.scanner.autoconfig.enabled' to true to enable it",
+  "DEBUG Exception caught during execution of command '[/usr/bin/git, config, --system, --show-origin, --list, -z]' in '/usr/bin', return code '128', error message 'fatal: unable to read config file '/etc/gitconfig': No such file or directory",
+]);
+const diagnostic = /(?:^|\s)(?:skipped|skipping|failed to|unable to|could not|cannot|not (?:be )?(?:analy[sz]ed|parsed)|error\b|(?:\w+\.)*\w*Exception\b)|\b(?:analysis|sensor)\b.*\bfailed\b|removed from the analysis scope/i;
+const cacheOperation = /^(?:INFO|DEBUG):?\s+(?:cache update skipped|skipping cache (?:update|because caching is disabled))$/i;
+const cssIdle = /^INFO:?\s+No CSS, PHP, HTML or VueJS files are found in the project\. CSS analysis is skipped\.?$/i;
+const yamlStatus = /^DEBUG:?\s+File file:\/\/\/usr\/src\/(.+) has syntax error\? (true|false)$/;
+const lookup = /^DEBUG:?\s+Parsing error rule key found: (?:null|yaml:[\w.-]+)$/;
+const excludedDirs = /^INFO:?\s+(\d+) director(?:y|ies) skipped because of exclusion patterns \(content not counted\)$/;
+const scaStart = /^INFO:?\s+-+ Gather SCA dependencies on project$/;
+const scaSkipped = /^INFO:?\s+Dependency analysis skipped$/;
+
+export function keepScannerLine(raw) {
+  const line = normalized(raw);
+  if (/^(?:INFO|WARN(?:ING)?|ERROR):?\s/.test(line)) return true;
+  if (noise.has(line.replace(/^DEBUG:?\s+/, "DEBUG "))) return false;
+  return indexed.test(line) || metadata.test(line) || diagnostic.test(line) || textProgress.test(line);
+}
+
+const success = /^INFO:?\s+(?:EXECUTION SUCCESS|ANALYSIS SUCCESSFUL(?:, you can find the results at: .+)?)$/;
+const indexed = /^DEBUG:?\s+'(.+)' indexed (as test )?with (?:no language|language '([\w.+-]*)')$/;
+const metadata = /^DEBUG:?\s+'(.+)' generated metadata with charset '[\w.:-]+'$/;
+
+const yamlStart = /^INFO:?\s+Sensor YAML Sensor \[yaml\]$/;
+const textStart = /^INFO:?\s+Sensor TextAndSecretsSensor \[text\]$/;
+const textDone = /^INFO:?\s+Sensor TextAndSecretsSensor \[text\] \(done\)(?: \| time=\d+ms)?$/;
+const sourceCount = /^INFO:?\s+(\d+) source files? to be analyzed$/;
+const sourceSummary = /^INFO:?\s+(\d+)\/(\d+) source (?:file has|files have) been analyzed$/;
+const textCount = /^INFO:?\s+([1-9]\d*) source files? to be analyzed for the text and secrets analysis$/;
+const textSummary = /^INFO:?\s+(\d+)\/(\d+) source (?:file has|files have) been analyzed for the text and secrets analysis$/;
+const textDebug = /^DEBUG:?\s+Analyzed files for the text and secrets analysis: (\d+)$/;
+const textProgress = /\d.*source files?.*for the text and secrets analysis|Analyzed files for the text and secrets analysis:/i;
+const invalidProgress = "ERROR Inconsistent text and secrets analysis";
+const jsonProfile = /^INFO:?\s+Quality profile for json:/;
+const inventory = files => files.map(([file]) => file).sort((a, b) => b.length - a.length);
+
+function yamlFile(uri) {
+  try { return decodeURIComponent(uri); } catch { return null; }
+}
+
+// 日志只写已知事件、快照路径和归一化的诊断。多行配置、HTTP 头及错误详情不透传。
+export function scannerLogFilter(files, scope, runId) {
+  const names = inventory(files);
+  const known = new Set(names);
+  const json = scope.suffixes("json", ".json");
+  let previous;
+  return raw => {
+    const line = normalized(raw);
+    const before = previous;
+    previous = line;
+    if (/^(?:docker:|.*\bexec:).*\bargument list too long\b/i.test(line))
+      return "ERROR Scanner argument list too long (E2BIG)\n";
+    if (/^(?:docker:\s*)?Cannot connect to the Docker daemon\b/i.test(line))
+      return "ERROR Cannot connect to the Docker daemon\n";
+    if (/^docker: Error response from daemon:/i.test(line)) {
+      if (/\bnetwork .+ not found\b/i.test(line)) return "ERROR Docker network not found\n";
+      if (/\bConflict\b.*container name/i.test(line)) return "ERROR Docker container name conflict\n";
+      return "ERROR Docker daemon failure\n";
+    }
+    if (!keepScannerLine(line)) return "";
+    const receipt = line.match(indexed) ?? line.match(metadata);
+    if (receipt && known.has(receipt[1]))
+      return json.some(s => receipt[1].toLowerCase().endsWith(s.toLowerCase())) ? raw : "";
+    if (jsonProfile.test(line)) return line.replace(/^INFO:?\s+/, "") === "Quality profile for json: Local json " + runId
+      ? raw : "ERROR JSON profile mismatch\n";
+    const status = line.match(yamlStatus);
+    if (status && known.has(yamlFile(status[1]))) return raw;
+    const skip = line.match(sensorSkip);
+    if (skip && (known.has(skip[1]) || noInput.has(skip[1]) || optionalSettings.has(skip[1]))) return raw;
+    if (excludedDirs.test(line) || scaStart.test(line) || (scaSkipped.test(line) && scaStart.test(before))
+        || yamlStart.test(line) || lookup.test(line) || cssIdle.test(line)
+        || textStart.test(line) || textDone.test(line) || textCount.test(line) || textSummary.test(line)
+        || textDebug.test(line) || cacheOperation.test(line)) return raw;
+    if (textProgress.test(line)) return invalidProgress + "\n";
+    const problem = fileProblem(line, names, () => true);
+    if (problem) {
+      if (problem.exclusion) return raw;
+      const subject = problem.file ? " file '" + problem.file + "'" : "";
+      if (/^skip/i.test(problem.reason)) return "WARN" + (subject || " file or sensor") + " skipped\n";
+      const reason = /Exception/i.test(problem.reason) ? "Exception" : problem.reason;
+      return "ERROR" + (reason === "ERROR" ? "" : " " + reason) + subject + "\n";
+    }
+    if (success.test(line)) return line.split(",", 1)[0] + "\n";
+    if (/^INFO:?\s+Sensor /.test(line)) {
+      const plugin = line.match(/\[(iac|javascript|yaml|web|text)\]( \(done\)(?: \| time=\d+ms)?)?$/);
+      return "INFO Sensor " + (plugin?.[0] ?? "[other]") + "\n";
+    }
+    if (sourceCount.test(line) || sourceSummary.test(line) || /^INFO:?\s+\d+ files? indexed(?: \(done\) \| time=\d+ms)?$/.test(line)) return raw;
+    return "";
+  };
+}
+
+// 中间进度允许停留或前进。总数必须稳定，抵达终值后不再接受进度。
+function advance(progress, [, current, total]) {
+  if ((progress.total !== undefined && progress.total !== total) || progress.current === total
+      || !Number.isSafeInteger(Number(total)) || Number(current) > Number(total)
+      || Number(current) < Number(progress.current ?? 0)) return false;
+  progress.total = total;
+  progress.current = current;
+  return true;
+}
+
+// 核验整轮传感器，不用汇总数量推断具体文件接受过密钥检查。
+function textSensorComplete(lines, end) {
+  let start = false, done = false;
+  const progress = {};
+  for (const [i, line] of lines.entries()) {
+    if (line === invalidProgress) return false;
+    if (textStart.test(line)) {
+      if (start || i >= end) return false;
+      start = true;
+    } else if (textDone.test(line)) {
+      if (!progress.total || progress.current !== progress.total || done || i >= end) return false;
+      done = true;
+    } else if (start && !done && /^INFO:?\s+Sensor /.test(line)) return false;
+    else if (textProgress.test(line)) {
+      if (!start || done) return false;
+      const count = line.match(textCount);
+      const summary = line.match(textSummary);
+      const debug = line.match(textDebug);
+      if (count && !progress.total) progress.total = count[1];
+      else if (summary && progress.total) {
+        if (!advance(progress, summary)) return false;
+      } else if (!debug || progress.current !== progress.total || debug[1] !== progress.total) return false;
+    }
   }
-  const matches = (patterns, file) => patterns.some(p => p.test(file));
-  const tests = values("test.inclusions").map(pattern);
-  function scope(roots, prefix, include, extra = []) {
-    const dirs = roots.map(root => path.posix.normalize(root).replace(/\/$/, ""));
-    if (dirs.some(d => d.startsWith("/") || d === ".." || d.startsWith("../")))
-      throw Error("无法核验项目外或绝对扫描路径");
-    const exclude = [...values("global." + prefix + "exclusions"),
-                     ...values(prefix + "exclusions")].map(pattern).concat(extra);
-    return file => dirs.some(d => d === "." || file === d || file.startsWith(d + "/"))
-      && (!include.length || matches(include, file)) && !matches(exclude, file);
+  return start ? done : null;
+}
+
+function jsonReceipts(lines, profiles, runId, test, end) {
+  const receipts = new Map();
+  const loaded = lines.filter(line => jsonProfile.test(line));
+  if (!zeroRuleJson(profiles) || !runId || loaded.length !== 1 || lines.indexOf(loaded[0]) >= lines.findIndex(line => textStart.test(line)) ||
+      loaded[0].replace(/^INFO:?\s+/, "") !== "Quality profile for json: Local json " + runId) return receipts;
+  for (const [i, line] of lines.entries()) {
+    const index = line.match(indexed);
+    const read = line.match(metadata);
+    const file = index?.[1] ?? read?.[1];
+    if (!file) continue;
+    // 重复、错序、错语言或错范围的证据不能被后面的正常日志覆盖。
+    const previous = receipts.get(file);
+    if (index && !receipts.has(file) && index[3] === "json" && Boolean(index[2]) === test.contains(file) && i < end)
+      receipts.set(file, { file, indexLine: i + 1 });
+    else if (read && previous && !previous.metadataLine && i < end) previous.metadataLine = i + 1;
+    else receipts.set(file, null);
   }
-  const source = scope(values("sources", "."), "", values("inclusions").map(pattern), tests);
-  const test = scope(values("tests"), "test.", tests);
+  return receipts;
+}
+
+function fileProblem(line, names, hasLanguage) {
+  if (/^INFO:?\s+EXECUTION FAILURE$/.test(line)) return { file: null, reason: "EXECUTION FAILURE" };
+  if (/^(?:ERROR|WARN):?\s+.*\b(?:Java heap space|heap out of memory|OutOfMemoryError)\b/i.test(line))
+    return { file: null, reason: "heap out of memory" };
+  if (/^(?:ERROR|WARN):?\s+.*\bbridge(?: server)? (?:is )?unresponsive\b/i.test(line))
+    return { file: null, reason: "bridge server unresponsive" };
+  if (!diagnostic.test(line)) return;
+  const warning = line.match(/^WARN:?\s+Syntax error in file: ([^/]+)$/);
+  if (warning) {
+    const candidates = names.filter(name => path.posix.basename(name) === warning[1]);
+    return { file: candidates.length === 1 ? candidates[0] : null, reason: "syntax error" };
+  }
+  const { message, paths } = logPaths(line, names, hasLanguage);
+  // A real failure takes precedence over any mention of skipping on the same line.
+  const failure = message.match(/(?:^|\s)(?:(?:(?:failed|unable) to|could not|cannot) (?:analy[sz]e|parse)|failed to process(?: file|(?=\s+\0))|syntax error)\b/i)
+    ?? message.match(/(?:^|\s)(?:ERROR(?=[:\s]|$)|parsing error|not (?:be )?(?:analy[sz]ed|parsed)|(?:\w+\.)*\w*Exception(?![\w/-]|\.\w))\b/i);
+  if (/\bsensor\b.*\bfailed\b/i.test(message)) return { file: null, reason: "sensor failed" };
+  const analysisFailed = message.match(/\banalysis(?: of .+?)? (?:has )?failed\b/i);
+  if (cacheOperation.test(message)) return;
+  if (/\bremoved from the analysis scope\b/i.test(message))
+    return { file: paths.length === 1 ? paths[0] : null, reason: "removed from the analysis scope" };
+  const skips = [...message.matchAll(/(?:^|\s)(?:(skipping (?:analysis of )?(?:file\b:?|(?=\0|['"]?(?:\/usr\/src\/|\.\/))))|skipped(?![\w/-]|\.\w)\b|skipping\b)/gi)];
+  const skip = skips[0];
+  if (!failure && !analysisFailed && !skip) return;
+  // Select the last clause before resolving its path. An unknown subject
+  // must not backtrack to a known skip or borrow a context path.
+  const target = analysisFailed?.[0].match(/^.*\banalysis of (.*)$/i)?.[1]
+    ?? (!failure && !analysisFailed && skips.length === 1 && skip[1]
+      ? message.slice(skip.index + skip[0].length).trimStart() : undefined);
+  const subject = (failure && message.slice(failure.index + failure[0].length)
+    .match(/^(?: file)?\s+\0(\d+)\0/i))
+    ?? target?.match(/^(?:file )?\0(\d+)\0/i);
+  const unambiguous = target === undefined && paths.length === 1 && skips.length <= 1;
+  const file = subject ? paths[subject[1]] : unambiguous ? paths[0] : null;
+  const explicit = /^(?:(?:INFO|DEBUG|WARN(?:ING)?|TRACE):?\s+)?(?:(?:file:? )?\0\d+\0 (?:was )?skipped|skipping (?:analysis of )?(?:file:? )?\0\d+\0) (?:by|due to) (?:an? )?exclusions?(?: patterns?)?\.?\s*$/i;
+  const reason = failure?.[0].trim() ?? (analysisFailed ? "analysis failed" : skip[0].trim());
+  return { file, reason, exclusion: !failure && !analysisFailed && explicit.test(message) };
+}
+
+export function auditScan(files, properties, settings, components, log, profiles = [], runId) {
+  const { source, test, values, suffixes } = scanScope(parseProperties(properties), settings);
   const jsExclude = values("javascript.exclusions").map(pattern);
   const languages = [
     ["js", "javascript", ".js,.jsx,.cjs,.mjs,.vue"],
@@ -98,72 +263,105 @@ export function auditScan(files, properties, settings, components, log) {
     ["web", "html", ".html,.htm,.xhtml"],
     ["yaml", "yaml", ".yaml,.yml"],
     ["json", "json", ".json"],
-  ].map(([id, key, defaults]) => [id, values(key + ".file.suffixes", defaults)
-    .map(s => s.startsWith(".") ? s : "." + s)]);
+  ].map(([id, key, defaults]) => [id, suffixes(key, defaults)]);
   const docker = values("docker.file.patterns", "Dockerfile,Dockerfile.*,*.dockerfile").map(pattern);
   const actual = new Map();
   for (const component of components) {
     if (!component.path || actual.has(component.path)) throw Error("本机文件组件缺失路径或分页重复");
     actual.set(component.path, component.language);
   }
-  const names = files.map(([file]) => file).sort((a, b) => b.length - a.length);
-  const expected = [], excluded = [], notApplicable = [], missing = [], failed = [];
+  const names = inventory(files);
+  const expected = [], excluded = [], notApplicable = [], missing = [], failed = [], componentJson = [], indexedJson = [];
+  const lines = log.split(/\r?\n/).map(normalized);
+  const end = lines.findIndex(line => success.test(line));
+  if (end < 0) failed.push({ file: null, reason: "缺少本轮 Scanner 成功日志" });
+  const text = textSensorComplete(lines, end);
+  if (text === false) failed.push({ file: null, reason: "文本与密钥传感器完成证据不完整或矛盾" });
+  const json = text ? jsonReceipts(lines, profiles, runId, test, end) : new Map();
+  const inputs = new Set();
+  let dependencyAnalysis = "unknown", excludedDirectories = 0, sensor;
   for (const [file] of files) {
     const ids = languages.filter(([, suffixes]) =>
       suffixes.some(s => file.toLowerCase().endsWith(s.toLowerCase()))).map(([id]) => id);
     if (matches(docker, path.basename(file)) || matches(docker, file)) ids.push("docker");
-    if ((!source(file) && !test(file)) ||
+    if ((!source.contains(file) && !test.contains(file)) ||
         (ids.length && ids.every(id => ["js", "ts"].includes(id)) && matches(jsExclude, file))) {
       excluded.push(file);
-    } else if (!ids.length) notApplicable.push(file);
-    else {
+      continue;
+    }
+    const language = actual.get(file);
+    if (language) inputs.add(language);
+    if (!ids.length) {
+      notApplicable.push(file);
+      if (/\.java$/i.test(file)) inputs.add("java");
+      if (/\.tf(?:vars)?(?:\.json)?$/i.test(file)) inputs.add("terraform");
+    } else {
       expected.push(file);
-      const language = actual.get(file);
-      if (!language || !ids.includes(language))
+      for (const id of ids) inputs.add(id);
+      // Community 的零规则 JSON 可能没有服务端叶组件。不能替代错配的组件或其他语言。
+      const onlyJson = ids.length === 1 && ids[0] === "json";
+      if (language === "json" && ids.includes(language)) componentJson.push(file);
+      else if (!actual.has(file) && onlyJson && json.get(file)?.metadataLine)
+        indexedJson.push(json.get(file));
+      else if (!language || !ids.includes(language))
         missing.push({ file, expected: ids, actual: language ?? null,
-          reason: !actual.has(file) ? "本次分析无文件组件" : language ? "语言不匹配" : "未识别语言" });
+          reason: actual.has(file) ? (language ? "语言不匹配" : "未识别语言")
+            : onlyJson ? "无文件组件或有效的零规则 JSON 回执" : "本次分析无文件组件" });
     }
   }
-  if (!/\b(?:EXECUTION SUCCESS|ANALYSIS SUCCESSFUL)\b/i.test(log))
-    failed.push({ file: null, reason: "缺少本轮 Scanner 成功日志" });
   const cssInput = name => ["css", "web", "php"].includes(actual.get(name)) || /\.(?:vue|php)$/i.test(name);
   const hasLanguage = name => Boolean(actual.get(name)) || matches(docker, name);
   // A file can still have a component even when its analyzer failed.
-  for (const [i, line] of log.split(/\r?\n/).entries()) {
-    if (!/fail|error|unable|cannot|not |skip|exception/i.test(line)) continue;
-    const { message, paths } = logPaths(line, names, hasLanguage);
-    // A real failure takes precedence over any mention of skipping on the same line.
-    const failure = message.match(/(?:^|\s)(?:(?:(?:failed|unable) to|could not|cannot) (?:analy[sz]e|parse)|failed to process(?: file|(?=\s+\0)))\b/i)
-      ?? message.match(/(?:^|\s)(?:ERROR(?=[:\s]|$)|parsing error|not (?:analy[sz]ed|parsed)|(?:\w+\.)*\w*Exception(?![\w/-]|\.\w))\b/i);
-    const analysisFailed = message.match(/\banalysis(?: of .+?)? (?:has )?failed\b/i);
-    const skips = [...message.matchAll(/(?:^|\s)(?:(skipping (?:analysis of )?(?:file\b:?|(?=\0|['"]?(?:\/usr\/src\/|\.\/))))|skipped(?![\w/-]|\.\w)\b)/gi)];
-    const skip = skips[0];
-    if (!failure && !analysisFailed && !skip) continue;
-    // Select the last clause before resolving its path. An unknown subject
-    // must not backtrack to a known skip or borrow a context path.
-    const target = analysisFailed?.[0].match(/^.*\banalysis of (.*)$/i)?.[1]
-      ?? (!failure && !analysisFailed && skips.length === 1 && skip[1]
-        ? message.slice(skip.index + skip[0].length).trimStart() : undefined);
-    const subject = (failure && message.slice(failure.index + failure[0].length)
-      .match(/^(?: file)?\s+\0(\d+)\0/i))
-      ?? target?.match(/^(?:file )?\0(\d+)\0/i);
-    const unambiguous = target === undefined && paths.length === 1 && skips.length <= 1;
-    const file = subject ? paths[subject[1]] : unambiguous ? paths[0] : null;
-    const count = message.match(/\b(\d+) files? (?:(?:was|were) )?skipped\b/i);
-    if (!failure && !analysisFailed && !count) {
-      const record = message.replace(/^\s*(?:\d\d:\d\d:\d\d(?:[.,]\d+)?\s+)?/, "");
-      // An idle CSS sensor is expected only if the inventory agrees.
-      if (/^INFO:?\s+No CSS, PHP, HTML or VueJS files are found in the project\. CSS analysis is skipped\.?\s*$/i.test(record)
-          && !expected.some(cssInput) && !notApplicable.some(cssInput)) continue;
-      const explicit = /^(?:(?:INFO|DEBUG|WARN(?:ING)?|TRACE):?\s+)?(?:(?:file:? )?\0\d+\0 (?:was )?skipped|skipping (?:analysis of )?(?:file:? )?\0\d+\0) (?:by|due to) (?:an? )?exclusions?(?: patterns?)?\.?\s*$/i;
-      if (excluded.includes(file) && explicit.test(record)) continue;
-      if (!paths.length && /skipped/i.test(skip[0]) &&
-          !/\b(?:WARN(?:ING)?|files?|exclusions?|analysis (?:(?:is|was) )?skipped)\b|['"/]|\.[a-z]/i.test(message)) continue;
+  let progress = {};
+  for (const [i, line] of lines.entries()) {
+    if (scaSkipped.test(line) && scaStart.test(lines[i - 1])) {
+      dependencyAnalysis = "skipped";
+      continue;
     }
-    const reason = failure?.[0].trim() ?? (analysisFailed ? "analysis failed" : skip[0].trim());
-    failed.push({ file, line: i + 1, reason });
+    const dirs = line.match(excludedDirs);
+    if (dirs) {
+      excludedDirectories += Number(dirs[1]);
+      continue;
+    }
+    const count = line.match(sourceCount);
+    const summary = line.match(sourceSummary);
+    const boundary = /^INFO:?\s+Sensor /.test(line);
+    if (boundary || count || i === end) {
+      if (progress.total && progress.total !== progress.current)
+        failed.push({ file: null, line: i + 1, reason: "传感器缺少完整的文件分析汇总" });
+      progress = { total: count?.[1] };
+    }
+    if (count || summary) {
+      if (i >= end || (summary && !advance(progress, summary)))
+        failed.push({ file: null, line: i + 1, reason: "文件分析进度矛盾" });
+      continue;
+    }
+    // YAML 插件先查询解析规则，再逐文件报告是否有语法错误。
+    if (boundary) sensor = line;
+    if (lookup.test(line) && yamlStart.test(sensor)) continue;
+    const syntaxError = line.match(yamlStatus);
+    if (syntaxError) {
+      if (syntaxError[2] === "true") {
+        const file = yamlFile(syntaxError[1]);
+        failed.push({ file: names.includes(file) ? file : null, line: i + 1, reason: "YAML syntax error" });
+      }
+      continue;
+    }
+    if (!keepScannerLine(line)) continue;
+    const skip = line.match(sensorSkip);
+    if (skip && !names.includes(skip[1])) {
+      const [, sensor, why] = skip;
+      const idle = why.startsWith("there") ? noInput.get(sensor)?.every(id => !inputs.has(id))
+        : optionalSettings.get(sensor)?.every(key => !values(key).length);
+      if (!idle) failed.push({ file: null, line: i + 1, reason: "传感器跳过，无法确认不适用" });
+      continue;
+    }
+    if (cssIdle.test(line) && !expected.some(cssInput) && !notApplicable.some(cssInput)) continue;
+    const problem = fileProblem(line, names, hasLanguage);
+    if (problem && !(problem.exclusion && excluded.includes(problem.file)))
+      failed.push({ file: problem.file, line: i + 1, reason: problem.reason });
   }
   if (!expected.length) failed.push({ file: null, reason: "未识别到预期语言文件，需核对范围" });
   return { complete: !missing.length && !failed.length,
-           expected, excluded, notApplicable, missing, failed };
+           expected, excluded, notApplicable, missing, failed, componentJson, indexedJson, excludedDirectories, dependencyAnalysis };
 }
