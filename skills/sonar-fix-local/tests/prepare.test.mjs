@@ -3,8 +3,9 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
-import { prepare, read } from "../scripts/local.mjs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { checkSnapshot, generateCoverage, prepare, read, save } from "../scripts/local.mjs";
 
 function fixture(t, settings, { yaml = false, languages = [], onFirstGet } = {}) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "sonar-prepare-test-"));
@@ -85,11 +86,157 @@ function fixture(t, settings, { yaml = false, languages = [], onFirstGet } = {})
     return { ok: true, status: 200, json: async () => responses[url.pathname] };
   };
   return {
+    base,
     root,
     calls,
     prepare: () => prepare(root, { cache: path.join(base, "cache"), fetcher }),
+    options: { cache: path.join(base, "cache"), fetcher },
   };
 }
+
+test("Sonar 以规范化根目录区分同一 HEAD 的工作区，续跑和报告须匹配", async (t) => {
+  const { base, root, calls, options } = fixture(t, []);
+  const main = fs.realpathSync(root);
+  const linked = path.join(fs.realpathSync(base), "linked");
+  const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  git(main, "symbolic-ref", "HEAD", "refs/heads/main");
+  fs.mkdirSync(path.join(main, "src"));
+  fs.writeFileSync(path.join(main, "src/file.ts"), "export {};");
+  git(main, "add", ".");
+  git(main, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "seed");
+  git(main, "switch", "-q", "--detach");
+  git(main, "worktree", "add", "-q", "--detach", linked);
+  const head = git(main, "rev-parse", "HEAD");
+  const previous = process.cwd();
+  try {
+    process.chdir(path.join(main, "src"));
+    const mainRun = await prepare(undefined, options);
+    const selected = await prepare(linked, { ...options, head, worktree: main });
+    const boundRun = await prepare(undefined, { ...options, worktree: linked });
+    process.chdir(path.join(linked, "src"));
+    const cwdRun = await prepare(undefined, options);
+    const state = run => read(path.join(run, "state.json"));
+    const manifest = run => read(path.join(run, "source-manifest.json"));
+    for (const [run, expectedRoot] of [[mainRun, main], [selected, linked], [boundRun, linked], [cwdRun, linked]]) {
+      for (const data of [state(run), manifest(run)])
+        assert.deepEqual([data.root, data.branch, data.head], [expectedRoot, null, head]);
+    }
+    assert.equal(state(mainRun).projectKey, state(selected).projectKey);
+    assert.equal(manifest(mainRun).sourceFingerprint, manifest(selected).sourceFingerprint);
+    process.chdir(main);
+    const report = path.join(base, "fresh.info");
+    const command = [process.execPath, "-e", `
+      const fs = require("node:fs");
+      if (process.cwd() !== ${JSON.stringify(linked)}) process.exit(1);
+      fs.writeFileSync(${JSON.stringify(report)}, "SF:business.ts\\nDA:1,1\\nend_of_record\\n");
+    `];
+    await assert.rejects(generateCoverage(selected, path.join(main, "foreign.info"), command), /root 不匹配.*linked.*project/);
+    await generateCoverage(selected, report, command);
+    assert.equal(read(path.join(selected, "coverage-receipt.json")).root, linked);
+    assert.equal(fs.readFileSync(path.join(selected, "source/src/file.ts"), "utf8"), "export {};");
+
+    const cli = (script, ...args) => spawnSync(process.execPath, [
+      fileURLToPath(new URL(`../scripts/${script}.mjs`, import.meta.url)), ...args,
+    ], { cwd: main, encoding: "utf8" });
+    const check = (run, ...args) => cli("local", "check", run, ...args, "--worktree", linked);
+    for (const [script, args] of [
+      ["local", ["check", mainRun]],
+      ["local", ["coverage", mainRun, "lcov.info", "--worktree", linked, "--", process.execPath]],
+      ["local", ["collect", mainRun]],
+      ["runtime", ["start", mainRun]],
+      ["runtime", ["scan", mainRun]],
+    ]) {
+      const rejected = cli(script, ...args, ...(args.includes("--") ? [] : ["--worktree", linked]));
+      assert.equal(rejected.status, 1, rejected.stderr);
+      assert.match(rejected.stderr, /root 不匹配.*linked.*project/);
+    }
+    const resultPath = path.join(base, "result.json");
+    const result = {
+      root: linked, head, branch: null, project: state(selected).project,
+      sourceFingerprint: manifest(selected).sourceFingerprint, analysisId: "fixture",
+      scanAudit: { complete: true }, snapshotMatchesCurrent: true,
+    };
+    const { scanAudit, snapshotMatchesCurrent, ...receipt } = result;
+    save(path.join(selected, "analysis-success.json"), receipt);
+    save(resultPath, result);
+    assert.equal(check(selected, resultPath).status, 0);
+    save(resultPath, { ...result, root: main });
+    assert.match(check(selected, resultPath).stderr, /root 不匹配.*linked.*project/);
+    save(resultPath, result);
+    save(path.join(selected, "analysis-success.json"), { ...receipt, root: main });
+    assert.match(check(selected, resultPath).stderr, /root 不匹配.*linked.*project/);
+
+    const onlineCalls = calls.length;
+    await assert.rejects(prepare(linked, { ...options, branch: "requested" }), /branch 不匹配.*requested.*null/);
+    await assert.rejects(prepare(linked, { ...options, head: "missing-commit" }), /missing-commit.*实际 HEAD/);
+    assert.equal(calls.length, onlineCalls);
+    git(linked, "switch", "-qc", "moved");
+    assert.match(check(selected).stderr, /branch 不匹配.*null.*moved/);
+    const literalPath = cli("local", "prepare", "--branch", "expected", "--", linked);
+    assert.equal(literalPath.status, 1, literalPath.stderr);
+    assert.match(literalPath.stderr, /branch 不匹配.*expected.*moved/);
+    git(main, "worktree", "remove", "--force", linked);
+    assert.match(check(selected).stderr, /linked.*ENOENT/);
+    const nested = path.join(main, "lost-worktree");
+    git(main, "worktree", "add", "-q", "--detach", nested);
+    git(main, "worktree", "remove", nested);
+    fs.mkdirSync(nested);
+    const rebound = cli("local", "prepare", "--worktree", nested, "--branch", "expected");
+    assert.equal(rebound.status, 1, rebound.stderr);
+    assert.match(rebound.stderr, /root 不匹配.*lost-worktree.*project"/);
+  } finally {
+    process.chdir(previous);
+  }
+});
+
+test("显式子项目使用自身规则、源码和覆盖率工作目录，锁仍按 worktree 所属仓库共享", async (t) => {
+  const { base, root, calls, options } = fixture(t, []);
+  const project = fs.realpathSync(root);
+  const web = path.join(project, "apps/web");
+  fs.mkdirSync(web, { recursive: true });
+  fs.writeFileSync(path.join(web, "sonar-project.properties"), "sonar.projectKey=web-project\n");
+  fs.writeFileSync(path.join(web, "page.ts"), "export {};\n");
+  const fullRun = await prepare(project, options);
+  const run = await prepare(web, options);
+  const state = read(path.join(run, "state.json"));
+  const manifest = read(path.join(run, "source-manifest.json"));
+  assert.deepEqual([state.root, state.projectRoot], [project, web]);
+  assert.deepEqual([manifest.root, manifest.projectRoot], [project, web]);
+  assert.equal(state.projectKey, read(path.join(fullRun, "state.json")).projectKey);
+  assert.equal(calls.findLast(url => url.pathname === "/api/qualityprofiles/search").searchParams.get("project"), "web-project");
+  assert.deepEqual(manifest.files.map(([name]) => name), ["page.ts", "sonar-project.properties"]);
+  const report = path.join(base, "web.info");
+  await generateCoverage(run, report, [process.execPath, "-e", `
+    if (process.cwd() !== ${JSON.stringify(web)}) process.exit(1);
+    require("node:fs").writeFileSync(${JSON.stringify(report)},
+      "SF:" + process.cwd() + "/page.ts\\nDA:1,1\\nend_of_record\\n");
+  `]);
+  assert.equal(read(path.join(run, "coverage-receipt.json")).projectRoot, web);
+  assert.match(fs.readFileSync(path.join(run, "source/coverage/lcov.info"), "utf8"), /^SF:page\.ts/m);
+});
+
+test("被忽略的中间目录符号链接不能把主工作区源码带入快照", async (t) => {
+  const { base, root, options } = fixture(t, []);
+  const main = fs.realpathSync(root);
+  const linked = path.join(fs.realpathSync(base), "linked");
+  const git = (...args) => execFileSync("git", args, { cwd: main, encoding: "utf8" }).trim();
+  git("symbolic-ref", "HEAD", "refs/heads/main");
+  fs.appendFileSync(path.join(main, ".gitignore"), "src\n");
+  fs.mkdirSync(path.join(main, "src"));
+  fs.writeFileSync(path.join(main, "src/page.ts"), "export const total = 1;\n");
+  git("add", ".");
+  git("add", "-f", "src/page.ts");
+  git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "seed");
+  git("worktree", "add", "-q", "--detach", linked);
+  const run = await prepare(linked, options);
+  assert.equal(checkSnapshot(run), true);
+
+  fs.rmSync(path.join(linked, "src"), { recursive: true });
+  fs.symlinkSync(path.join(main, "src"), path.join(linked, "src"), "dir");
+  fs.writeFileSync(path.join(main, "src/page.ts"), "export const total = 2;\n");
+  assert.throws(() => checkSnapshot(run), /符号链接源码：src\/page\.ts/);
+  await assert.rejects(prepare(linked, options), /符号链接源码：src\/page\.ts/);
+});
 
 test("prepare 在首次 GET 前拒绝 Scanner 不支持的续行及无效本地参数", async (t) => {
   const f = fixture(t, []);

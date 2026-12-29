@@ -1,12 +1,14 @@
 # 本机分析操作
 
-以下 `<skill-directory>` 指实际安装目录，`<project-root>` 指目标 Git 工作区。脚本不替用户选择测试命令，也不修改项目配置。
+以下 `<skill-directory>` 指实际安装目录，`<project-root>` 指已确认的规范化 Git worktree 根目录。项目目录默认为该根目录，也可显式选定其中包含 `sonar-project.properties` 的子项目。脚本不替用户选择测试命令，也不修改项目配置。
 
 ## 采集与启动
 
-1. 核对项目 AGENTS.md、Git 状态、测试命令、依赖和隔离环境。对普通修复保留已有改动；只读诊断不修复。使用项目指定的 Node 版本。
-2. 执行 `node <skill-directory>/scripts/local.mjs prepare <project-root>`。标准输出为唯一的个人运行目录，后续简称 `<run>`；源码快照包含 Git 已跟踪文件和非忽略的未跟踪文件，跳过已删除文件，拒绝环境凭据、符号链接及未支持语言。忽略的环境文件、node_modules 和 .git 不复制。
-3. 执行 `node <skill-directory>/scripts/runtime.mjs start <run> [port]`。端口默认 19090，冲突时选择其他空闲高位端口，不停止已有服务。
+1. 先采用用户给定路径，其次使用任务已经绑定的 worktree，两者均无时才用本次命令的实际工作目录。运行 `git -C "<selected-dir>" rev-parse --show-toplevel` 并规范化结果，记录根目录、分支和 HEAD。确认路径或引用不匹配时报告实际值并停止受影响步骤。同仓库的其他 worktree 和同一 HEAD 的报告都不能替代已选定的源码目标。在确认的 worktree 核对 AGENTS.md、Git 状态、测试命令、依赖和隔离环境。对普通修复保留已有改动；只读诊断不修复。使用项目指定的 Node 版本。
+2. 整个 worktree 执行 `node <skill-directory>/scripts/local.mjs prepare --worktree <project-root>`。用户指定子项目时，执行 `node <skill-directory>/scripts/local.mjs prepare <子项目目录>`，使用该目录的 Sonar 配置、源码和测试。可追加 `--branch <branch>`、`--head <commit>` 执行校验。没有传路径的独立调用才从实际工作目录解析 Git 根目录。标准输出为唯一的个人运行目录，后续简称 `<run>`。比对 `state.json` 和 `source-manifest.json` 的 `root`、`branch`、`head` 和 `projectRoot` 与任务记录。`root` 是 Git worktree 根目录，`projectRoot` 是实际项目目录，分离 HEAD 时分支为 `null`。源码快照包含项目目录内 Git 已跟踪文件和非忽略的未跟踪文件，跳过已删除文件，拒绝环境凭据、符号链接及未支持语言。忽略的环境文件、node_modules 和 .git 不复制。
+3. 执行 `node <skill-directory>/scripts/runtime.mjs start <run> [port] --worktree <project-root>`。端口默认 19090，冲突时选择其他空闲高位端口，不停止已有服务。
+
+继续已有 run 时显式传 `--worktree <project-root>`，用于在任何操作前对照运行目录与本任务目标。各入口仍支持仅凭 run 继续，并从其状态读取绑定的 worktree 和项目目录。目标移除、分支或 HEAD 变化时停止继续分析，扫描、覆盖率和结果采集沿用当前 run 的失败清理流程。项目锁缺失时，已采集的 run 仍可按持久化 Docker 身份和资源标签清理。若出现新租约或归属不符，保留资源和凭据。缺少 worktree 来源字段的旧 run 应重新采集；所属 Docker 资源仍可按原有身份校验流程清理。如果选错运行目录，先核对正确的 run，按该 run 的实际归属处理清理。
 
 `prepare` 只建立快照和配置，不获取 Sonar 运行锁；覆盖率阶段同样不获取锁。`start` 在首次异步操作前登记当前 run 的启动状态，核对本机 Docker context、Unix socket 和 daemon ID 后，按项目级 project key 原子创建锁目录。锁元数据写入原始项目身份、project key、run ID、运行目录、持有进程和创建时间。Git worktree 通过 canonical `git-common-dir` 共享锁，非 Git 项目使用 canonical project root，最终 key 为稳定 SHA-256 哈希。锁由本 Skill 的内部 holder 跨越独立的 start/scan/stop 进程持有。
 
@@ -25,16 +27,16 @@ Docker 当前 context 必须为本机 Unix socket，拒绝 SSH/TCP 远端。首�
 推荐让报告写入个人目录；例如支持 Vitest 的 npm 项目：
 
 ```sh
-node <skill-directory>/scripts/local.mjs coverage <run> <run>/coverage/lcov.info -- npm run test:coverage -- --coverage.reportsDirectory=<run>/coverage
+node <skill-directory>/scripts/local.mjs coverage <run> <run>/coverage/lcov.info --worktree <project-root> -- npm run test:coverage -- --coverage.reportsDirectory=<run>/coverage
 ```
 
 上述只是示例：按实际包管理器及覆盖率工具替换命令，不给不支持 Vitest 参数的工具追加选项。若工具仅支持项目内报告，使用项目已有的被忽略输出路径，例如：
 
 ```sh
-node <skill-directory>/scripts/local.mjs coverage <run> coverage/lcov.info -- npm run test:coverage
+node <skill-directory>/scripts/local.mjs coverage <run> coverage/lcov.info --worktree <project-root> -- npm run test:coverage
 ```
 
-覆盖率命令在原项目根目录执行，参数数组直接传给进程，不经过 shell。输出存入 `<run>/coverage.log`。工具检查命令退出成功、源码执行前后不变、报告新生成且有效；把宿主绝对路径归一为快照相对路径，拒绝不在源码清单中的 LCOV 文件。命令所需环境由当前进程提供，但 Sonar 凭据不传给测试进程。收到中断时先向本次覆盖率命令的独立进程组发送对应终止信号，1 秒宽限期后对该进程组发送 `SIGKILL`；即使 npm 等启动器先退出，也保留强杀计时器清理后代进程。Docker 命令同样使用异步、可取消的子进程，不阻塞中断处理；日志句柄在 `finally` 中关闭，随后统一进入当前 run 清理。
+覆盖率命令在 run 绑定的项目目录执行，参数数组直接传给进程，不经过 shell。输出存入 `<run>/coverage.log`。工具检查命令退出成功、执行前后目标及源码不变、报告新生成且有效；拒绝其他 worktree 下的报告，把宿主绝对路径归一为快照相对路径，拒绝不在源码清单中的 LCOV 文件。命令所需环境由当前进程提供，但 Sonar 凭据不传给测试进程。收到中断时先向本次覆盖率命令的独立进程组发送对应终止信号，1 秒宽限期后对该进程组发送 `SIGKILL`；即使 npm 等启动器先退出，也保留强杀计时器清理后代进程。Docker 命令同样使用异步、可取消的子进程，不阻塞中断处理；日志句柄在 `finally` 中关闭，随后统一进入当前 run 清理。
 
 同一 run 再次生成覆盖率时，工具会先使旧凭证失效，并记录旧 LCOV 的文件身份、大小及纳秒 mtime，仅权限变化造成的 ctime 更新不算重新生成。即使旧文件刚刚生成，只要本次命令没有重写或替换它就拒绝导入；相同内容重新写入或原子替换可以通过。粗粒度文件系统无法证明变化时保守拒绝。命令失败、无法启动或报告校验失败后，Scanner 都不能继续使用旧 LCOV。只有本次生成及全部校验成功后才重建凭证。
 
@@ -43,10 +45,10 @@ node <skill-directory>/scripts/local.mjs coverage <run> coverage/lcov.info -- np
 ## 扫描与读取
 
 ```sh
-node <skill-directory>/scripts/runtime.mjs scan <run>
+node <skill-directory>/scripts/runtime.mjs scan <run> --worktree <project-root>
 ```
 
-Scanner 只读挂载源码与原项目 node_modules，写入个人缓存/工作目录。扫描前检查本轮容器归属、内部网络、配置比对、源码指纹和覆盖率哈希；命令行强制本机地址、独立 project key 和本机 LCOV 路径。保留项目原有 exclusions，仅额外排除个人快照 Git 元数据。
+Scanner 只读挂载 `<run>/source` 和项目目录的 node_modules，写入个人缓存/工作目录。采集和复核当前源码时，拒绝文件及其中间目录的符号链接。扫描前核对挂载目录中的全部清单文件及哈希，拒绝额外文件和符号链接。快照 Git 索引按原规则排除，生成的 LCOV 由覆盖率凭证单独校验。若清单已有 `coverage/lcov.info` 或其子文件，原文件留在快照中，新生成的 LCOV 写入 `<run>/lcov.info` 并作为独立只读文件挂载。扫描同时检查项目当前源码指纹、本轮容器归属、内部网络和配置比对。命令行强制本机地址、独立 project key 和本机 LCOV 路径。
 
 文本/密钥检测同步 `sonar.text.activate`、`sonar.text.inclusions.activate`、`sonar.text.inclusions` 和 `sonar.text.excluded.file.suffixes`，导入后按原始 scalar/数组形态读回校验。Kotlin 的 `.kt`、`.kts` 均不在支持范围，采集阶段直接拒绝。
 
@@ -63,7 +65,7 @@ Scanner 默认容器上限 4096 MiB、Node 堆上限 2560 MiB、Java 堆上限 5
 若 Docker 记录了 Scanner 容器 OOM，且有足够余量，可只提高本次 Scanner 容器上限，保持 Node 堆不变：
 
 ```sh
-SFL_SCANNER_MEMORY_MIB=5120 node <skill-directory>/scripts/runtime.mjs scan <run>
+SFL_SCANNER_MEMORY_MIB=5120 node <skill-directory>/scripts/runtime.mjs scan <run> --worktree <project-root>
 ```
 
 若复扫明确报告 Node 堆耗尽，再用 `SFL_SCANNER_NODE_HEAP_MIB` 配合提高容器上限。两个参数均为 MiB 正整数，仅作用于该次 `scan`。容器上限须大于 Node 和 Java 堆上限之和，并为堆外内存留出余量。
@@ -74,7 +76,7 @@ SFL_SCANNER_MEMORY_MIB=5120 node <skill-directory>/scripts/runtime.mjs scan <run
 
 退出码 0 表示本机分析完成、范围检查通过且快照匹配。2 表示源码漂移或扫描不完整，区分 `snapshotMatchesCurrent` 和 `scanComplete`，保留报告并执行 stop。1 表示环境、同步、覆盖率或分析失败。失败不能当成零问题，也不回退到旧线上结果来证明当前代码。
 
-普通修复前检查 `node <skill-directory>/scripts/local.mjs check <run>` 和目标代码位置。检查与修复间仍可能发生并行编辑，应按实际文件核验，不把旧行号机械套入新代码。修复后执行相关验证；每次复扫先清理上一 run，再从 prepare 建立新 run，保留旧报告和快照。默认复扫一次，明确授权多轮时按主流程的目标与停止条件执行。
+在使用报告或修复前，执行 `node <skill-directory>/scripts/local.mjs check <run> <run>/result.json --worktree <project-root>`。脚本核对 worktree、项目目录、分支、HEAD、挂载快照、当前源码指纹、报告完整性及本轮 analysisId。检查通过后在确认的项目目录核对代码位置，显式在该目录执行修复和相关测试。检查与修复间仍可能发生并行编辑，应按实际文件核验，不把旧行号机械套入新代码。每次复扫先清理上一 run，再核对同一个 worktree 的路径、分支和 HEAD，沿用上一次的项目目录建立新 run。保留旧报告和快照。默认复扫一次，明确授权多轮时按主流程的目标与停止条件执行。
 
 ## 清理与交付
 

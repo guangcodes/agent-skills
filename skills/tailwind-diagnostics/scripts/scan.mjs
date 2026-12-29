@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import { spawnSync, spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
+import { parseArgs } from "node:util";
 
 const languages = {
   html: "html", htm: "html", css: "css", scss: "scss", less: "less",
@@ -12,13 +13,55 @@ const languages = {
   js: "javascript", jsx: "javascriptreact", ts: "typescript", tsx: "typescriptreact",
   vue: "vue", svelte: "svelte", astro: "astro", mdx: "mdx", php: "php",
 };
-let root = process.argv[2] ?? ".";
 const gitPath = file => file.split(path.sep).join("/");
-const uri = file => pathToFileURL(path.resolve(root, file)).href;
 const timeout = Number(process.env.TAILWIND_TIMEOUT_MS ?? 15000);
-const report = { root, status: "failed", files: [] };
+const report = { status: "failed", files: [] };
 
-function snapshot(capture = false) {
+function git(directory, args, optional = false) {
+  const result = spawnSync("git", args, { cwd: directory, encoding: "utf8" });
+  if (optional && result.status === 1) return null;
+  if (result.status !== 0)
+    throw Error(`Expected Git worktree at ${directory}, could not resolve it: ${result.error?.code ?? result.stderr.trim()}`);
+  return result.stdout.replace(/\r?\n$/, "");
+}
+
+function match(expected, actual) {
+  for (const [key, value] of Object.entries(expected)) {
+    if (actual[key] !== value)
+      throw Error(`${key} mismatch: expected ${JSON.stringify(value)}, actual ${JSON.stringify(actual[key])}`);
+  }
+}
+
+function resolveTarget(directory, options = {}) {
+  if (options.worktree === "") throw Error("--worktree must not be empty");
+  for (const name of ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"]) {
+    if (process.env[name] !== undefined)
+      throw Error(`Expected Git worktree from the selected directory, but ${name} overrides it`);
+  }
+  const expected = options.worktree === undefined ? undefined : fs.realpathSync(options.worktree);
+  const selected = directory ?? expected ?? process.cwd();
+  const worktree = fs.realpathSync(git(selected, ["rev-parse", "--show-toplevel"]));
+  if (expected !== undefined) match({ worktree: expected }, { worktree });
+  const physical = fs.realpathSync(selected);
+  const relative = path.relative(worktree, physical);
+  if (relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative))
+    throw Error(`Expected Git worktree to contain ${physical}, actual root: ${worktree}`);
+  const target = {
+    root: directory === undefined ? worktree : physical,
+    worktree,
+    branch: git(worktree, ["symbolic-ref", "--quiet", "HEAD"], true)?.replace(/^refs\/heads\//, "") ?? null,
+    head: git(worktree, ["rev-parse", "--verify", "--quiet", "HEAD"], true),
+  };
+  if (options.branch !== undefined) match({ branch: options.branch.replace(/^refs\/heads\//, "") }, target);
+  if (options.head !== undefined) {
+    const commit = git(worktree, ["rev-parse", "--verify", "--quiet", "--end-of-options", `${options.head}^{commit}`], true);
+    if (!commit) throw Error(`Expected commit ${options.head} cannot be resolved, actual HEAD: ${target.head}`);
+    match({ head: commit }, target);
+  }
+  return target;
+}
+
+function snapshot(root, capture = false) {
   const listing = spawnSync("git", ["ls-files", "-co", "--exclude-standard", "-z", "--", "."],
     { cwd: root, maxBuffer: 32 << 20, encoding: "utf8", env: { ...process.env, LC_ALL: "C" } });
   if (listing.error) throw listing.error;
@@ -48,15 +91,16 @@ function snapshot(capture = false) {
 }
 
 // One outstanding operation. Ignore notifications for closed or unrelated documents.
-async function scan() {
-  root = report.root = fs.realpathSync(root);
-  const initial = snapshot(true);
+async function scan(target, config) {
+  const { root } = target;
+  const uri = file => pathToFileURL(path.resolve(root, file)).href;
+  Object.assign(report, target);
+  const initial = snapshot(root, true);
   report.files = initial.sources.map(({ file }) => ({ file, status: "unattempted" }));
   report.before = initial.digest;
   report.expected = initial.sources.length;
   const req = createRequire(path.join(root, "package.json"));
   report.version = req("tailwindcss/package.json").version;
-  const config = process.argv[3] && gitPath(path.normalize(process.argv[3]));
   if (config && (path.isAbsolute(config) || config.split("/").includes("..") ||
       !initial.names.has(config) || !fs.statSync(path.join(root, config)).isFile())) throw Error("Invalid config");
   const server = spawn(process.env.TAILWIND_SERVER ?? "tailwindcss-language-server", ["--stdio"],
@@ -192,18 +236,49 @@ async function scan() {
     report.status = report.expected && report.files.every(f => f.diagnostics) ? "complete" : "incomplete";
   } finally {
     server.kill();
-    report.after = snapshot().digest;
+    match(target, resolveTarget(root));
+    report.after = snapshot(root).digest;
     if (report.after !== report.before) report.status = "drift";
   }
 }
 
-try { await scan(); }
+let check;
+try {
+  const { values, positionals: [directory, configArg] } = parseArgs({
+    allowPositionals: true,
+    options: {
+      worktree: { type: "string" }, branch: { type: "string" },
+      head: { type: "string" }, check: { type: "string" },
+    },
+  });
+  check = values.check;
+  report.root = directory ?? values.worktree ?? process.cwd();
+  const target = resolveTarget(directory, values);
+  const config = configArg && gitPath(path.normalize(configArg));
+  if (check !== undefined) {
+    const saved = JSON.parse(fs.readFileSync(check, "utf8"));
+    match(target, saved);
+    if (config) match({ config }, { config: saved.configs?.[0] });
+    if (saved.status !== "complete" || !(saved.expected > 0) || saved.received !== saved.expected ||
+        !saved.probe || !saved.before || saved.after !== saved.before)
+      throw Error("Report is incomplete or its scan snapshot changed");
+    const { root } = target;
+    match({ digest: saved.before }, { digest: snapshot(root).digest });
+    match(target, resolveTarget(root));
+  } else {
+    await scan(target, config);
+  }
+}
 catch (e) {
+  if (check !== undefined) console.error(e.message);
   if (report.status === "complete") report.status = "failed";
   if (e.code === "MODULE_NOT_FOUND") report.status = "unrecognized";
   report.error = e.message;
+  process.exitCode = 2;
 }
-report.received = report.files.filter(f => f.diagnostics).length;
-report.issues = report.files.reduce((total, f) => total + (f.diagnostics?.length ?? 0), 0);
-console.log(JSON.stringify(report, null, 2));
-if (report.status !== "complete") process.exitCode = 2;
+if (check === undefined) {
+  report.received = report.files.filter(f => f.diagnostics).length;
+  report.issues = report.files.reduce((total, f) => total + (f.diagnostics?.length ?? 0), 0);
+  console.log(JSON.stringify(report, null, 2));
+  if (report.status !== "complete") process.exitCode = 2;
+}
